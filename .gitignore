@@ -1,2 +1,7 @@
 target/
 *.bak.*
+__pycache__/
+*.pyc
+.env*
+*.key
+*.pem

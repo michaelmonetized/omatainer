@@ -20,16 +20,53 @@ Item {
   property bool deckBPlaying: false
   property var midi: []
   property string error: ""
+  property var cmdQueue: []
+
+  readonly property var allowedOps: [
+    "togglePlay",
+    "play",
+    "stop",
+    "record",
+    "tap",
+    "deckA",
+    "deckB",
+    "cueA",
+    "cueB",
+    "scene",
+    "status",
+    "reload-theme"
+  ]
 
   readonly property string bin: {
     var home = Quickshell.env("HOME") || ""
-    return home + "/.local/bin/omatainer"
+    return home ? (home + "/.local/bin/omatainer") : ""
   }
 
-  function send(op) {
-    ctl.command = [root.bin, "ctl", op]
-    ctl.running = false
+  function pumpQueue() {
+    if (ctl.running || cmdQueue.length === 0)
+      return
+    var next = cmdQueue[0]
+    cmdQueue = cmdQueue.slice(1)
+    ctl.command = next
     ctl.running = true
+  }
+
+  function send(op, extraArgs) {
+    if (!root.bin)
+      return "error: HOME is unset"
+    if (allowedOps.indexOf(op) === -1)
+      return "error: unsupported op"
+    var args = [root.bin, "ctl", op]
+    if (Array.isArray(extraArgs)) {
+      for (var i = 0; i < extraArgs.length; i++)
+        args.push(String(extraArgs[i]))
+    }
+    if (cmdQueue.length >= 32)
+      return "error: command queue full"
+    var nextQueue = cmdQueue.slice()
+    nextQueue.push(args)
+    cmdQueue = nextQueue
+    pumpQueue()
     return "ok"
   }
 
@@ -42,7 +79,12 @@ Item {
   function deckBPlay() { return send("deckB") }
   function cueA() { return send("cueA") }
   function cueB() { return send("cueB") }
-  function scene(n) { return send("scene") }
+
+  function scene(n) {
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 1 || n > 8)
+      return "error: scene must be an integer 1..8"
+    return send("scene", [String(n)])
+  }
 
   function applyState(payload) {
     running = payload.ok === true
@@ -79,8 +121,8 @@ Item {
 
   Process {
     id: follow
-    running: true
-    command: [root.bin, "ctl", "follow"]
+    running: root.bin !== ""
+    command: root.bin !== "" ? [root.bin, "ctl", "follow"] : []
     stdout: SplitParser {
       onRead: function(line) {
         try {
@@ -97,13 +139,17 @@ Item {
         console.warn("omatainer:", line)
       }
     }
-    onExited: restartDelay.restart()
+    onExited: {
+      if (root.bin !== "")
+        restartDelay.restart()
+    }
   }
 
   Process {
     id: ctl
     running: false
-    command: [root.bin, "ctl", "status"]
+    command: root.bin !== "" ? [root.bin, "ctl", "status"] : []
+    onExited: root.pumpQueue()
   }
 
   Timer {
@@ -111,7 +157,7 @@ Item {
     interval: 1500
     repeat: false
     onTriggered: {
-      if (!follow.running)
+      if (root.bin !== "" && !follow.running)
         follow.running = true
     }
   }
@@ -126,6 +172,7 @@ Item {
     function tap(): string { return root.tap() }
     function deckA(): string { return root.deckAPlay() }
     function deckB(): string { return root.deckBPlay() }
+    function scene(n: int): string { return root.scene(n) }
     function launch(): string { root.launch(); return "ok" }
     function status(): string { return root.statusJson() }
   }

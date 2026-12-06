@@ -320,7 +320,7 @@ pub struct Sample {
     pub sr: u32,
     pub ch: u16,
     pub data: Vec<f32>,
-    pub peaks: Vec<[f32; 3]>,
+    pub peaks: std::sync::Arc<Vec<[f32; 3]>>,
     pub bpm: f32,
     pub path: String,
 }
@@ -666,7 +666,7 @@ pub fn decode_audio(path: &std::path::Path) -> anyhow::Result<Sample> {
     if data.is_empty() {
         anyhow::bail!("empty decode");
     }
-    let peaks = peaks_3band(&data, ch, 2048);
+    let peaks = std::sync::Arc::new(peaks_3band(&data, ch, 2048));
     let bpm = detect_bpm(&data, ch, sr);
     Ok(Sample {
         name: path

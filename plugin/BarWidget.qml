@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Layouts
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 
 BarWidget {
@@ -18,6 +19,15 @@ BarWidget {
   readonly property string deckB: svc ? svc.deckB : ""
   readonly property string error: svc ? svc.error : ""
 
+  readonly property string statusSummary: {
+    if (!running)
+      return "engine idle"
+    var bits = [Math.round(bpm) + " bpm", playing ? "playing" : "stopped"]
+    if (recording)
+      bits.push("recording")
+    return bits.join(" · ")
+  }
+
   readonly property string liveLabel: {
     if (root.vertical)
       return playing ? "󰐊" : "󰝚"
@@ -31,12 +41,31 @@ BarWidget {
     return bits.join(" · ")
   }
 
+  readonly property string fullTooltip: {
+    var lines = []
+    if (root.running) {
+      lines.push("Omatainer: " + root.statusSummary)
+      if (root.deckA)
+        lines.push("Deck A: " + root.deckA)
+      if (root.deckB)
+        lines.push("Deck B: " + root.deckB)
+    } else {
+      lines.push("Omatainer: idle")
+      if (root.error)
+        lines.push("Status: " + root.error)
+    }
+    lines.push("Left-click: menu · Right-click: play/stop · Middle-click: tap tempo")
+    return lines.join("\n")
+  }
+
+  readonly property color popupTextColor: (Commons.Color.popups && Commons.Color.popups.text) ? Commons.Color.popups.text : Commons.Color.foreground
+
   readonly property color liveColor: {
     if (recording)
-      return Color.urgent
+      return Commons.Color.urgent
     if (playing)
-      return root.bar ? root.bar.barForeground : Color.foreground
-    return Color.muted
+      return root.bar ? root.bar.barForeground : Commons.Color.foreground
+    return Commons.Util.alpha(root.bar ? root.bar.barForeground : Commons.Color.foreground, 0.85)
   }
 
   readonly property bool opened: popupOpen
@@ -56,11 +85,13 @@ BarWidget {
     text: root.liveLabel
     foreground: root.liveColor
     useActiveColor: false
-    tooltipText: root.running
-      ? ("omatainer  " + Math.round(root.bpm) + " bpm" + (root.deckA ? "\nA  " + root.deckA : "") + (root.deckB ? "\nB  " + root.deckB : ""))
-      : (root.error || "omatainer idle — click to launch")
+    tooltipText: root.fullTooltip
     horizontalMargin: 8.75
     verticalPadding: 8.75
+    Accessible.role: Accessible.Button
+    Accessible.name: "Omatainer — " + root.statusSummary
+    Accessible.description: "Left-click to open controls, right-click to toggle playback, middle-click to tap tempo"
+    Accessible.onPressAction: root.togglePanel()
 
     onPressed: function(b) {
       if (b === Qt.RightButton) {
@@ -100,8 +131,9 @@ BarWidget {
 
       Text {
         width: parent.width
-        text: "omatainer"
-        color: Color.popups.text
+        text: "Omatainer"
+        textFormat: Text.PlainText
+        color: root.popupTextColor
         font.family: Style.font.family
         font.pixelSize: Style.font.subtitle
         font.bold: true
@@ -109,10 +141,20 @@ BarWidget {
 
       Text {
         width: parent.width
-        text: root.running
-          ? (Math.round(root.bpm) + " bpm  ·  " + (root.playing ? "playing" : "stopped"))
-          : "engine idle"
-        color: Color.muted
+        text: root.statusSummary
+        textFormat: Text.PlainText
+        color: Commons.Util.alpha(root.popupTextColor, 0.85)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
+      }
+
+      Text {
+        width: parent.width
+        visible: !root.running && root.error !== ""
+        wrapMode: Text.WordWrap
+        text: root.error
+        textFormat: Text.PlainText
+        color: Commons.Color.urgent
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
       }
@@ -121,8 +163,9 @@ BarWidget {
         width: parent.width
         visible: root.deckA !== "" || root.deckB !== ""
         wrapMode: Text.WordWrap
-        text: "A  " + (root.deckA || "empty") + "\nB  " + (root.deckB || "empty")
-        color: Color.popups.text
+        text: "Deck A: " + (root.deckA || "empty") + "\nDeck B: " + (root.deckB || "empty")
+        textFormat: Text.PlainText
+        color: root.popupTextColor
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
       }
@@ -131,11 +174,17 @@ BarWidget {
         spacing: Style.space(6)
 
         Button {
+          id: playButton
+          focusable: true
           text: root.playing ? "Stop" : "Play"
           active: root.playing
-          foreground: Color.popups.text
+          foreground: root.popupTextColor
           horizontalPadding: Style.spacing.controlPaddingX
           verticalPadding: Style.spacing.controlPaddingY
+          Accessible.role: Accessible.Button
+          Accessible.name: root.playing ? "Stop session" : "Play session"
+          Accessible.description: "Toggle Omatainer session transport"
+          Accessible.onPressAction: playButton.clicked()
           onClicked: {
             if (root.svc)
               root.svc.togglePlay()
@@ -145,18 +194,30 @@ BarWidget {
         }
 
         Button {
+          id: openButton
+          focusable: true
           text: "Open"
-          foreground: Color.popups.text
+          foreground: root.popupTextColor
           horizontalPadding: Style.spacing.controlPaddingX
           verticalPadding: Style.spacing.controlPaddingY
+          Accessible.role: Accessible.Button
+          Accessible.name: "Open Omatainer"
+          Accessible.description: "Launch or focus the Omatainer desktop window"
+          Accessible.onPressAction: openButton.clicked()
           onClicked: root.launchApp()
         }
 
         Button {
-          text: "Tap"
-          foreground: Color.popups.text
+          id: tapButton
+          focusable: true
+          text: "Tap tempo"
+          foreground: root.popupTextColor
           horizontalPadding: Style.spacing.controlPaddingX
           verticalPadding: Style.spacing.controlPaddingY
+          Accessible.role: Accessible.Button
+          Accessible.name: "Tap tempo"
+          Accessible.description: "Tap to set session BPM"
+          Accessible.onPressAction: tapButton.clicked()
           onClicked: if (root.svc) root.svc.tap()
         }
       }

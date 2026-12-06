@@ -2,11 +2,11 @@
 Type=Application
 Name=Omatainer
 GenericName=DAW and DJ
-Comment=Sequencer, arranger, composer, and dual-deck DJ — Omarchy native
+Comment=Linux DAW, clip launcher, sampler, and dual-deck live DJ surface with USB MIDI
 Exec=omatainer
 Icon=org.omarchy.omatainer
 Terminal=false
 Categories=AudioVideo;Audio;Midi;Sequencer;Player;
 StartupWMClass=org.omarchy.omatainer
 StartupNotify=true
-Keywords=daw;dj;ableton;serato;midi;omarchy;deck;platter;session;
+Keywords=daw;dj;ableton;serato;midi;omarchy;deck;platter;session;music;audio;mixer;sampler;pipewire;alsa;hyprland;linux;

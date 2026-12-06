@@ -9,6 +9,7 @@ use crate::engine::dsp::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -742,7 +743,7 @@ impl RtEngine {
         self.cpu_acc = self.cpu_acc * 0.9 + (dt / budget.max(1e-6)) * 0.1;
         self.frames_done += frames as u64;
         if self.frames_done % (self.sr as u64 / 8).max(1) < frames as u64 {
-            self.publish();
+            self.publish_try();
         }
     }
 
@@ -1056,8 +1057,12 @@ impl RtEngine {
                 }
             }
             Command::LaunchScene { scene } => {
+                let s = scene as usize;
+                if s >= SCENES {
+                    return;
+                }
                 for t in 0..self.tracks.len() {
-                    if self.tracks[t].clips[scene as usize].occupied() {
+                    if self.tracks[t].clips[s].occupied() {
                         self.apply(Command::LaunchClip {
                             track: t as u8,
                             scene,
@@ -1095,8 +1100,18 @@ impl RtEngine {
                 }
             }
             Command::DeckSync { deck } => {
-                let d = &mut self.decks[deck as usize % DECKS];
-                d.sync = !d.sync;
+                let di = deck as usize % DECKS;
+                let turning_on = !self.decks[di].sync;
+                self.decks[di].sync = turning_on;
+                if turning_on {
+                    let other = 1 - di;
+                    let target_bpm = self.decks[other]
+                        .audio
+                        .as_ref()
+                        .map(|a| a.bpm.max(1.0) * self.decks[other].pitch_rate())
+                        .unwrap_or(self.bpm.max(1.0));
+                    self.decks[di].sync_bpm = target_bpm;
+                }
             }
             Command::DeckJog { deck, delta } => {
                 let d = &mut self.decks[deck as usize % DECKS];
@@ -1448,12 +1463,18 @@ impl RtEngine {
                 d.pitch_range = (d.pitch_range + 1) % 3;
             }
             Command::FireClip { track, scene, looping } => {
+                if (scene as usize) >= SCENES || (track as usize) >= self.tracks.len() {
+                    return;
+                }
                 self.apply(Command::LaunchClip { track, scene });
                 if let Some(p) = self.tracks.get_mut(track as usize).and_then(|t| t.playing.as_mut()) {
                     p.looping = looping;
                 }
             }
             Command::ToggleScene { scene } => {
+                if (scene as usize) >= SCENES {
+                    return;
+                }
                 let active = self.tracks.iter().any(|t| t.playing.map(|p| p.scene) == Some(scene));
                 if active {
                     for t in &mut self.tracks {
@@ -1466,11 +1487,18 @@ impl RtEngine {
                 }
             }
             Command::RestartScene { scene } => {
+                if (scene as usize) >= SCENES {
+                    return;
+                }
                 self.apply(Command::LaunchScene { scene });
             }
             Command::AddScene { scene } => {
+                let s = scene as usize;
+                if s >= SCENES {
+                    return;
+                }
                 for t in 0..self.tracks.len() {
-                    if self.tracks[t].clips[scene as usize].occupied() {
+                    if self.tracks[t].clips[s].occupied() {
                         self.apply(Command::LaunchClip {
                             track: t as u8,
                             scene,
@@ -1590,6 +1618,17 @@ impl RtEngine {
     }
 
     pub fn publish(&self) {
+        let mut guard = self.snap.lock();
+        self.write_snapshot(&mut guard);
+    }
+
+    pub fn publish_try(&self) {
+        if let Some(mut guard) = self.snap.try_lock() {
+            self.write_snapshot(&mut guard);
+        }
+    }
+
+    fn write_snapshot(&self, guard: &mut Snapshot) {
         let mut tracks = Vec::with_capacity(TRACKS);
         for t in &self.tracks {
             tracks.push(TrackSnap {
@@ -1641,9 +1680,11 @@ impl RtEngine {
                 loop_on: d.loop_on,
                 hotcues: std::array::from_fn(|i| d.hotcues[i].set),
                 meter: d.meter,
-                peaks: std::sync::Arc::new(
-                    d.audio.as_ref().map(|a| a.peaks.clone()).unwrap_or_default(),
-                ),
+                peaks: d
+                    .audio
+                    .as_ref()
+                    .map(|a| Arc::clone(&a.peaks))
+                    .unwrap_or_default(),
                 duration: d.audio.as_ref().map(|a| {
                     if a.sr == 0 {
                         0.0
@@ -1657,8 +1698,8 @@ impl RtEngine {
             })
             .collect();
         let bar = (self.beat / 4.0).floor() as u32 + 1;
-        let midi = self.snap.lock().midi.clone();
-        *self.snap.lock() = Snapshot {
+        let midi = std::mem::take(&mut guard.midi);
+        *guard = Snapshot {
             playing: self.playing,
             recording: self.recording,
             bpm: self.bpm,
@@ -1859,7 +1900,7 @@ fn demo_stems(sr: u32, bpm: f32) -> (Arc<Sample>, Arc<Sample>) {
     }
 
     let mk = |name: &str, data: Vec<f32>| {
-        let peaks = peaks_3band(&data, 2, 2048);
+        let peaks = Arc::new(peaks_3band(&data, 2, 2048));
         Arc::new(Sample {
             name: name.into(),
             sr,
@@ -1874,7 +1915,7 @@ fn demo_stems(sr: u32, bpm: f32) -> (Arc<Sample>, Arc<Sample>) {
 }
 
 fn mk_samp(name: &str, sr: u32, data: Vec<f32>) -> Arc<Sample> {
-    let peaks = peaks_3band(&data, 1, 64);
+    let peaks = Arc::new(peaks_3band(&data, 1, 64));
     Arc::new(Sample {
         name: name.into(),
         sr,
@@ -1917,7 +1958,7 @@ fn build_kit(sr: u32) -> [Arc<Sample>; 6] {
     let names = ["Kick", "Snare", "Hat", "Clap", "OpenHat", "Tom"];
     std::array::from_fn(|i| {
         let data = synth_drum(i as u8, sr);
-        let peaks = peaks_3band(&data, 1, 128);
+        let peaks = Arc::new(peaks_3band(&data, 1, 128));
         Arc::new(Sample {
             name: names[i].into(),
             sr,
@@ -1934,7 +1975,10 @@ pub struct Engine {
     pub cmd: crossbeam_channel::Sender<Command>,
     pub snap: Arc<Mutex<Snapshot>>,
     pub midi: midi::MidiHub,
-    _audio: audio::AudioOut,
+    audio: Option<audio::AudioOut>,
+    audio_error: Option<String>,
+    silent_stop: Option<Arc<AtomicBool>>,
+    silent_thread: Option<std::thread::JoinHandle<()>>,
     pub rt: Arc<Mutex<RtEngine>>,
 }
 
@@ -1943,24 +1987,70 @@ impl Engine {
         let (tx, rx) = crossbeam_channel::bounded(256);
         let snap = Arc::new(Mutex::new(Snapshot::default()));
         let rt = Arc::new(Mutex::new(RtEngine::new(48000.0, rx, snap.clone())));
-        let audio = audio::start(rt.clone())?;
+        let (audio, audio_error, silent_stop, silent_thread) = match audio::start(rt.clone()) {
+            Ok(out) => (Some(out), None, None, None),
+            Err(err) => {
+                let msg = err.to_string();
+                eprintln!(
+                    "warning: audio output unavailable ({msg}); starting in silent mode"
+                );
+                rt.lock().set_sample_rate(48000);
+                let (stop, handle) = spawn_silent_ticker(rt.clone());
+                (None, Some(msg), Some(stop), handle)
+            }
+        };
         let midi = midi::MidiHub::start(tx.clone());
+        snap.lock().midi = midi
+            .devices
+            .lock()
+            .iter()
+            .map(|d| format!("{} · {}", d.name, d.map))
+            .collect();
         Ok(Self {
             cmd: tx,
             snap,
             midi,
-            _audio: audio,
+            audio,
+            audio_error,
+            silent_stop,
+            silent_thread,
             rt,
         })
     }
 
-    pub fn send(&self, c: Command) {
-        if let Some(mut rt) = self.rt.try_lock() {
-            rt.apply(c);
-            rt.publish();
-        } else {
-            let _ = self.cmd.try_send(c);
+    #[cfg(test)]
+    pub fn start_silent_for_test() -> Self {
+        let (tx, rx) = crossbeam_channel::bounded(256);
+        let snap = Arc::new(Mutex::new(Snapshot::default()));
+        let rt = Arc::new(Mutex::new(RtEngine::new(48000.0, rx, snap.clone())));
+        let (stop, handle) = spawn_silent_ticker(rt.clone());
+        let midi = midi::MidiHub::start(tx.clone());
+        Self {
+            cmd: tx,
+            snap,
+            midi,
+            audio: None,
+            audio_error: Some("test silent mode".into()),
+            silent_stop: Some(stop),
+            silent_thread: handle,
+            rt,
         }
+    }
+
+    pub fn try_send_command(&self, c: Command) -> Result<(), &'static str> {
+        dispatch_rt_command(&self.rt, &self.cmd, c, None)
+    }
+
+    pub fn send(&self, c: Command) {
+        let _ = self.try_send_command(c);
+    }
+
+    pub fn audio_active(&self) -> bool {
+        self.audio.is_some()
+    }
+
+    pub fn audio_error(&self) -> Option<&str> {
+        self.audio_error.as_deref()
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -1986,8 +2076,77 @@ impl Engine {
     }
 
     pub fn sr(&self) -> u32 {
-        self._audio.sr
+        self.audio.as_ref().map(|a| a.sr).unwrap_or(48000)
     }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        if let Some(stop) = self.silent_stop.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(handle) = self.silent_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub fn dispatch_rt_command(
+    rt: &Mutex<RtEngine>,
+    cmd: &crossbeam_channel::Sender<Command>,
+    c: Command,
+    wait: Option<Duration>,
+) -> Result<(), &'static str> {
+    let guard = match wait {
+        Some(timeout) => rt.try_lock_for(timeout),
+        None => rt.try_lock(),
+    };
+    if let Some(mut e) = guard {
+        // Preserve FIFO command ordering by draining queued commands first.
+        while let Ok(prev) = e.cmd_rx.try_recv() {
+            e.apply(prev);
+        }
+        e.apply(c);
+        e.publish();
+        Ok(())
+    } else {
+        cmd.try_send(c).map_err(|_| "engine command queue full")
+    }
+}
+
+fn spawn_silent_ticker(
+    rt: Arc<Mutex<RtEngine>>,
+) -> (Arc<AtomicBool>, Option<std::thread::JoinHandle<()>>) {
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_c = Arc::clone(&stop);
+    let handle = std::thread::Builder::new()
+        .name("omatainer-silent".into())
+        .spawn(move || {
+            const TICK_MS: u64 = 20;
+            const FRAMES: usize = 960;
+            let mut scratch = vec![0.0f32; FRAMES * 2];
+            while !stop_c.load(Ordering::Relaxed) {
+                {
+                    let mut e = rt.lock();
+                    let mut had_cmd = false;
+                    while let Ok(c) = e.cmd_rx.try_recv() {
+                        e.apply(c);
+                        had_cmd = true;
+                    }
+                    let active = e.playing || e.decks.iter().any(|d| d.playing || d.touching);
+                    if active {
+                        scratch.fill(0.0);
+                        e.process(&mut scratch);
+                        e.publish();
+                    } else if had_cmd {
+                        e.publish();
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(TICK_MS));
+            }
+        })
+        .ok();
+    (stop, handle)
 }
 
 #[cfg(test)]
@@ -2262,5 +2421,102 @@ mod tests {
         assert!(rt.decks[0].pos < 1.0, "reload must re-seek the stem");
         rt.apply(Command::LoadBuiltin { deck: 1, stem: 1 });
         assert!(rt.decks[1].title.contains("Harmony"));
+    }
+
+    #[test]
+    fn out_of_bounds_scene_commands_do_not_panic_or_clobber_playing() {
+        let mut rt = engine();
+        rt.apply(Command::LaunchScene { scene: 0 });
+        assert_eq!(rt.tracks[0].playing.map(|p| p.scene), Some(0));
+
+        for bad in [SCENES as u8, 9, u8::MAX] {
+            rt.apply(Command::LaunchScene { scene: bad });
+            rt.apply(Command::AddScene { scene: bad });
+            rt.apply(Command::ToggleScene { scene: bad });
+            rt.apply(Command::RestartScene { scene: bad });
+            rt.apply(Command::FireClip {
+                track: 0,
+                scene: bad,
+                looping: true,
+            });
+            rt.apply(Command::LaunchClip {
+                track: 0,
+                scene: bad,
+            });
+        }
+        rt.apply(Command::FireClip {
+            track: TRACKS as u8,
+            scene: 0,
+            looping: true,
+        });
+        assert_eq!(
+            rt.tracks[0].playing.map(|p| p.scene),
+            Some(0),
+            "invalid scene/track commands must preserve active clips"
+        );
+    }
+
+    #[test]
+    fn deck_sync_targets_other_decks_pitched_bpm_or_session_bpm() {
+        let mut rt = engine();
+        rt.decks[0].pitch_range = 2;
+        rt.decks[0].pitch = 0.75;
+        let expected = rt.decks[0].audio.as_ref().unwrap().bpm * rt.decks[0].pitch_rate();
+        rt.apply(Command::DeckSync { deck: 1 });
+        assert!(rt.decks[1].sync);
+        assert!(
+            (rt.decks[1].sync_bpm - expected).abs() < 0.1,
+            "sync_bpm={} expected={expected}",
+            rt.decks[1].sync_bpm
+        );
+
+        rt.apply(Command::DeckUnload { deck: 0 });
+        rt.bpm = 132.0;
+        rt.apply(Command::DeckSync { deck: 1 });
+        assert!(!rt.decks[1].sync);
+        rt.apply(Command::DeckSync { deck: 1 });
+        assert!((rt.decks[1].sync_bpm - 132.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn silent_mode_engine_drains_commands_and_advances_when_playing() {
+        let eng = Engine::start_silent_for_test();
+        assert!(!eng.audio_active());
+        assert_eq!(eng.sr(), 48000);
+        eng.cmd.send(Command::SetBpm(136.0)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while (eng.snapshot().bpm - 136.0).abs() >= 0.01 {
+            assert!(Instant::now() < deadline, "timed out waiting for SetBpm");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        eng.cmd.send(Command::TogglePlay).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let snap = eng.snapshot();
+            if snap.playing && snap.beat > 0.0 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for silent mode beat advance"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(eng);
+    }
+
+    #[test]
+    fn dispatch_rt_command_drains_queued_commands_in_fifo_order() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let snap = Arc::new(Mutex::new(Snapshot::default()));
+        let rt = Mutex::new(RtEngine::new(48000.0, rx, snap));
+        // Enqueue an earlier command via channel, then send a later command directly.
+        tx.send(Command::SetBpm(110.0)).unwrap();
+        dispatch_rt_command(&rt, &tx, Command::NudgeBpm(5.0), None).unwrap();
+        assert!(
+            (rt.lock().bpm - 115.0).abs() < 0.01,
+            "expected queued SetBpm(110) before NudgeBpm(+5)"
+        );
     }
 }

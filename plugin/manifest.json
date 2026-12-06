@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "id": "omatainer",
   "name": "Omatainer",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "author": "michael",
-  "description": "Sequencer, arranger, composer, and dual-deck DJ in one Omarchy-native surface",
+  "description": "Clip launcher, sampler, FX rack, and dual-deck live DJ surface for Linux and Omarchy",
   "kinds": [
     "service",
     "bar-widget"

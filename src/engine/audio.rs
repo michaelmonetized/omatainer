@@ -10,26 +10,72 @@ pub struct AudioOut {
     pub _stream: cpal::Stream,
 }
 
+fn select_output_config(device: &cpal::Device) -> anyhow::Result<cpal::SupportedStreamConfig> {
+    if let Ok(cfg) = device.default_output_config() {
+        return Ok(cfg);
+    }
+    let mut best: Option<cpal::SupportedStreamConfig> = None;
+    let ranges = device.supported_output_configs().context(
+        "no supported audio output configurations (check PipeWire/ALSA with wpctl status)",
+    )?;
+    for range in ranges {
+        let preferred_sr = cpal::SampleRate(48_000);
+        let candidate =
+            if range.min_sample_rate() <= preferred_sr && preferred_sr <= range.max_sample_rate() {
+                range.with_sample_rate(preferred_sr)
+            } else {
+                range.with_max_sample_rate()
+            };
+        let better = match &best {
+            None => true,
+            Some(cur) => {
+                let c_stereo = candidate.channels() >= 2;
+                let b_stereo = cur.channels() >= 2;
+                let c_f32 = matches!(candidate.sample_format(), cpal::SampleFormat::F32);
+                let b_f32 = matches!(cur.sample_format(), cpal::SampleFormat::F32);
+                (c_stereo, c_f32) > (b_stereo, b_f32)
+            }
+        };
+        if better {
+            best = Some(candidate);
+        }
+    }
+    best.context("no usable audio output configuration found (check PipeWire/ALSA)")
+}
+
 pub fn start(rt: Arc<Mutex<RtEngine>>) -> anyhow::Result<AudioOut> {
     let host = cpal::default_host();
-    let device = host
-        .default_output_device()
-        .context("no default audio output (PipeWire/ALSA)")?;
-    let cfg = device.default_output_config().context("output config")?;
+    let device = host.default_output_device().context(
+        "no default audio output device (check PipeWire/ALSA with wpctl status or pactl info)",
+    )?;
+    let cfg = select_output_config(&device)?;
     let sr = cfg.sample_rate().0;
-    {
-        let mut e = rt.lock();
-        e.set_sample_rate(sr);
-    }
-    let err_fn = |e| eprintln!("omatainer audio: {e}");
+    let err_fn = |e| eprintln!("warning: omatainer audio stream error: {e}");
     let stream = match cfg.sample_format() {
-        cpal::SampleFormat::F32 => build::<f32>(&device, &cfg.into(), rt, err_fn)?,
-        cpal::SampleFormat::I16 => build::<i16>(&device, &cfg.into(), rt, err_fn)?,
-        cpal::SampleFormat::U16 => build::<u16>(&device, &cfg.into(), rt, err_fn)?,
-        other => anyhow::bail!("unsupported sample format {other}"),
+        cpal::SampleFormat::F32 => build::<f32>(&device, &cfg.into(), rt.clone(), err_fn)?,
+        cpal::SampleFormat::F64 => build::<f64>(&device, &cfg.into(), rt.clone(), err_fn)?,
+        cpal::SampleFormat::I16 => build::<i16>(&device, &cfg.into(), rt.clone(), err_fn)?,
+        cpal::SampleFormat::U16 => build::<u16>(&device, &cfg.into(), rt.clone(), err_fn)?,
+        cpal::SampleFormat::I32 => build::<i32>(&device, &cfg.into(), rt.clone(), err_fn)?,
+        cpal::SampleFormat::U32 => build::<u32>(&device, &cfg.into(), rt.clone(), err_fn)?,
+        cpal::SampleFormat::I8 => build::<i8>(&device, &cfg.into(), rt.clone(), err_fn)?,
+        cpal::SampleFormat::U8 => build::<u8>(&device, &cfg.into(), rt.clone(), err_fn)?,
+        other => anyhow::bail!("unsupported audio sample format {other}"),
     };
-    stream.play()?;
-    Ok(AudioOut { sr, _stream: stream })
+    let prev_sr = {
+        let mut e = rt.lock();
+        let prev = e.sr.round().max(1.0) as u32;
+        e.set_sample_rate(sr);
+        prev
+    };
+    if let Err(err) = stream.play().context("failed to start audio output stream") {
+        rt.lock().set_sample_rate(prev_sr);
+        return Err(err);
+    }
+    Ok(AudioOut {
+        sr,
+        _stream: stream,
+    })
 }
 
 fn build<T>(
