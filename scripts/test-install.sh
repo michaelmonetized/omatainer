@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
-# Sandboxed automated test suite for scripts/install-omarchy.sh and scripts/patch-omarchy-configs.py.
+# Sandboxed automated test suite for install.sh, scripts/install-omarchy.sh,
+# scripts/patch-omarchy-configs.py, scripts/package-release.sh, and release helpers.
 # Never modifies the host user's HOME, ~/.local/bin, or ~/.config.
 set -euo pipefail
+export PYTHONDONTWRITEBYTECODE=1
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd -P)"
+ROOT_INSTALLER="$ROOT/install.sh"
 INSTALLER="$ROOT/scripts/install-omarchy.sh"
 PATCHER="$ROOT/scripts/patch-omarchy-configs.py"
+PACKAGER="$ROOT/scripts/package-release.sh"
 SANDBOX_ROOT="$(mktemp -d)"
 export TMPDIR="$SANDBOX_ROOT/tmp"
 mkdir -p "$TMPDIR"
@@ -18,7 +22,7 @@ cleanup() {
     kill -TERM "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
-  rm -rf "$SANDBOX_ROOT"
+  rm -rf -- "$SANDBOX_ROOT"
 }
 trap cleanup EXIT
 
@@ -27,24 +31,71 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 
 assert_no_leftovers() {
   local home="$1"
-  if find "$home" \( -name '.omatainer.*' -o -name '.*.tmp.*' \) | grep -q .; then
+  if [[ -n "$(find "$home" \( -name '.omatainer.*' -o -name '.*.tmp.*' \))" ]]; then
     fail "leftover temp/backup files in $home"
   fi
   if [[ -n "$(ls -A "$TMPDIR" 2>/dev/null || true)" ]]; then
-    fail "leftover transaction temp files in TMPDIR ($TMPDIR)"
+    fail "leftover transaction/staging temp files in TMPDIR ($TMPDIR): $(ls -A "$TMPDIR")"
   fi
 }
+
+# Build a tiny ELF binary (if cc is available) that responds to --version with
+# "omatainer 0.1.2" and sleeps when passed a numeric argument (for real ELF ETXTBSY tests).
+STUB_BIN_ELF="$SANDBOX_ROOT/stub_omatainer"
+if command -v cc >/dev/null 2>&1; then
+  cat > "$SANDBOX_ROOT/stub_omatainer.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (argc >= 2 && strcmp(argv[1], "--version") == 0) {
+    puts("omatainer 0.1.2");
+    return 0;
+  }
+  if (argc >= 2 && strcmp(argv[1], "--help") == 0) {
+    puts("omatainer help");
+    return 0;
+  }
+  if (argc >= 2) {
+    int secs = atoi(argv[1]);
+    if (secs > 0) {
+      sleep((unsigned int)secs);
+    }
+  }
+  return 0;
+}
+EOF
+  cc -O2 "$SANDBOX_ROOT/stub_omatainer.c" -o "$STUB_BIN_ELF"
+  rm -f -- "$SANDBOX_ROOT/stub_omatainer.c"
+else
+  cat > "$STUB_BIN_ELF" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "--version" ]]; then
+  echo "omatainer 0.1.2"
+  exit 0
+fi
+if [[ "${1:-}" =~ ^[0-9]+$ ]]; then
+  sleep "$1"
+fi
+exit 0
+EOF
+  chmod 0755 "$STUB_BIN_ELF"
+fi
 
 make_fake_repo() {
   local dir="$1"
   mkdir -p "$dir/scripts" "$dir/contrib" "$dir/plugin" "$dir/target/release"
+  cp "$ROOT_INSTALLER" "$dir/install.sh"
   cp "$INSTALLER" "$dir/scripts/install-omarchy.sh"
   cp "$PATCHER" "$dir/scripts/patch-omarchy-configs.py"
-  chmod +x "$dir/scripts/install-omarchy.sh" "$dir/scripts/patch-omarchy-configs.py"
+  chmod +x "$dir/install.sh" "$dir/scripts/install-omarchy.sh" "$dir/scripts/patch-omarchy-configs.py"
   cp "$ROOT/contrib/"* "$dir/contrib/"
   cp "$ROOT/plugin/"* "$dir/plugin/"
-  # Real ELF binary (copy of /bin/sleep) for realistic executable + ETXTBSY tests
-  cp /bin/sleep "$dir/target/release/omatainer"
+  cp "$ROOT/LICENSE" "$dir/LICENSE"
+  cp "$ROOT/README.md" "$dir/README.md"
+  cp "$ROOT/CHANGELOG.md" "$dir/CHANGELOG.md"
+  cp "$STUB_BIN_ELF" "$dir/target/release/omatainer"
   chmod 0755 "$dir/target/release/omatainer"
 }
 
@@ -90,6 +141,17 @@ EOF
   chmod +x "$dir/hyprctl"
 }
 
+make_allowlist_bin() {
+  local dir="$1"
+  shift
+  mkdir -p "$dir"
+  local cmd p
+  for cmd in "$@"; do
+    p="$(command -v "$cmd" 2>/dev/null || true)"
+    [[ -n "$p" ]] && ln -sf "$p" "$dir/$cmd"
+  done
+}
+
 seed_omarchy_home() {
   local home="$1"
   mkdir -p \
@@ -133,9 +195,14 @@ EOF
 FAKE_REPO="$SANDBOX_ROOT/repo"
 make_fake_repo "$FAKE_REPO"
 
+# ---------------------------------------------------------------------------
+# Existing install-omarchy.sh & patch-omarchy-configs.py tests (1–13)
+# ---------------------------------------------------------------------------
+
 # 1. --help
 out="$("$FAKE_REPO/scripts/install-omarchy.sh" --help)"
 grep -q -- "--bin-only" <<< "$out" || fail "--help missing --bin-only"
+grep -q -- "--binary" <<< "$out" || fail "--help missing --binary"
 pass "--help"
 
 # 2. Invalid control char in HOME rejected
@@ -161,19 +228,18 @@ grep -Fq "dry-run complete (no files changed)" <<< "$dry_out" || fail "--dry-run
 assert_no_leftovers "$H_DRY"
 pass "--dry-run zero mutations + zero hyprctl reloads"
 
-# 4. --bin-only works without python3 even when Omarchy configs exist, and escapes Exec= per spec
+# 4. --bin-only works without python3 even when Omarchy configs exist, escapes Exec= per spec,
+#    and routes PATH warning strictly to stderr while printing App Launcher on stdout
 H_BIN="$SANDBOX_ROOT/home \$bin"
 seed_omarchy_home "$H_BIN"
 NO_PY_BIN="$SANDBOX_ROOT/no_py_bin"
-mkdir -p "$NO_PY_BIN"
-for cmd in bash dirname pwd id getent grep mktemp mkdir cp chmod mv rm stat readlink tr cut find; do
-  p="$(command -v "$cmd" 2>/dev/null || true)"
-  [[ -n "$p" ]] && ln -sf "$p" "$NO_PY_BIN/$cmd"
-done
+make_allowlist_bin "$NO_PY_BIN" bash dirname basename pwd id getent grep mktemp mkdir cp chmod mv rm rmdir stat readlink tr cut find awk sed tar gzip sha256sum cmp uname wc head tail
 before_bin_cfg="$(cd "$H_BIN/.config" && find . -type f -exec sha256sum {} + | sort)"
+BIN_STDOUT="$SANDBOX_ROOT/bin_stdout.txt"
+BIN_STDERR="$SANDBOX_ROOT/bin_stderr.txt"
 HOME="$H_BIN" XDG_CONFIG_HOME="$H_BIN/.config" XDG_DATA_HOME="$H_BIN/.local/share" \
   HYPRLAND_INSTANCE_SIGNATURE="" PATH="$NO_PY_BIN" \
-  "$FAKE_REPO/scripts/install-omarchy.sh" --bin-only --skip-build >/dev/null
+  "$FAKE_REPO/scripts/install-omarchy.sh" --bin-only --skip-build >"$BIN_STDOUT" 2>"$BIN_STDERR"
 after_bin_cfg="$(cd "$H_BIN/.config" && find . -type f -exec sha256sum {} + | sort)"
 [[ -x "$H_BIN/.local/bin/omatainer" ]] || fail "--bin-only binary missing"
 [[ "$before_bin_cfg" == "$after_bin_cfg" ]] || fail "--bin-only touched Omarchy/Hyprland configs"
@@ -181,22 +247,28 @@ expected_exec="Exec=\"$SANDBOX_ROOT/home \\\\\$bin/.local/bin/omatainer\""
 grep -Fq "$expected_exec" "$H_BIN/.local/share/applications/org.omarchy.omatainer.desktop" \
   || fail "--bin-only desktop Exec= not escaped per Desktop Entry spec (expected: $expected_exec)"
 [[ ! -d "$H_BIN/.config/omarchy/plugins/omatainer" ]] || fail "--bin-only should not install plugin"
+grep -Fq 'App launcher:' "$BIN_STDOUT" || fail "summary missing App launcher line on stdout"
+grep -Fq 'warning:' "$BIN_STDERR" || fail "PATH warning not emitted to stderr"
+! grep -Fq 'warning:' "$BIN_STDOUT" || fail "warning leaked onto stdout"
 assert_no_leftovers "$H_BIN"
-pass "--bin-only standalone install without python3 + spec-compliant Exec= escaping"
+pass "--bin-only standalone install without python3 + spec-compliant Exec= + stdout/stderr split"
 
 # 5. Real ELF running-binary atomic replacement (ETXTBSY test)
+cp "$(command -v sleep)" "$H_BIN/.local/bin/omatainer"
+chmod 0755 "$H_BIN/.local/bin/omatainer"
 "$H_BIN/.local/bin/omatainer" 30 &
 sleep_pid=$!
 PIDS_TO_REAP+=("$sleep_pid")
 old_inode="$(stat -c %i "$H_BIN/.local/bin/omatainer")"
-HOME="$H_BIN" XDG_CONFIG_HOME="$H_BIN/.config" XDG_DATA_HOME="$H_BIN/.local/share" \
-  "$FAKE_REPO/scripts/install-omarchy.sh" --bin-only --skip-build >/dev/null
+up_out="$(HOME="$H_BIN" XDG_CONFIG_HOME="$H_BIN/.config" XDG_DATA_HOME="$H_BIN/.local/share" \
+  "$FAKE_REPO/scripts/install-omarchy.sh" --bin-only --skip-build 2>/dev/null)"
 new_inode="$(stat -c %i "$H_BIN/.local/bin/omatainer")"
 [[ "$old_inode" != "$new_inode" ]] || fail "atomic replacement did not swap inode"
+grep -Fq "upgraded omatainer 0.1.2" <<< "$up_out" || fail "upgrade summary not reported"
 kill -0 "$sleep_pid" 2>/dev/null || fail "running ELF process died during atomic replacement"
 kill -TERM "$sleep_pid" 2>/dev/null || true
 wait "$sleep_pid" 2>/dev/null || true
-pass "running ELF binary atomic replacement (inode swapped, PID survived)"
+pass "running ELF binary atomic replacement (inode swapped, PID survived, upgrade summary)"
 
 # 6. Full Omarchy install + idempotency + JSONC/Lua comments + o.rebind + runtime HOME hook
 H_FULL="$SANDBOX_ROOT/home_full"
@@ -210,9 +282,8 @@ require("hypr.apps.other")
 EOF
 HOME="$H_FULL" XDG_CONFIG_HOME="$H_FULL/.config" XDG_DATA_HOME="$H_FULL/.local/share" \
   HYPRLAND_INSTANCE_SIGNATURE="test" PATH="$STUB_OK:$PATH" \
-  "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >/dev/null
+  "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >/dev/null 2>&1
 grep -Fq 'require("hypr.apps.omatainer")' "$H_FULL/.config/hypr/hyprland.lua" || fail "hyprland.lua not patched"
-# Ensure require("hypr.apps.omatainer") was appended outside the multi-line --[[ ... ]] block comment
 tail -n 1 "$H_FULL/.config/hypr/hyprland.lua" | grep -Fq 'require("hypr.apps.omatainer")' \
   || fail "hyprland.lua inserted inside multi-line block comment"
 grep -Fq 'o.rebind("SUPER + O"' "$H_FULL/.config/hypr/bindings.lua" || fail "bindings.lua should use o.rebind"
@@ -222,7 +293,6 @@ grep -Fq '"${HOME:?}/.local/bin/omatainer" ctl reload-theme' "$H_FULL/.config/om
   || fail "theme hook does not use runtime HOME"
 [[ -f "$H_FULL/.config/omarchy/plugins/omatainer/Service.qml" ]] || fail "plugin not installed"
 
-# Partial pre-existing bindings.lua should only add the missing binding (no duplicate)
 cat > "$H_FULL/.config/hypr/bindings_partial.lua" <<'EOF'
 o.rebind("SUPER + O", "Omatainer", o.launch_sole("org.omarchy.omatainer", "omatainer"))
 EOF
@@ -233,11 +303,10 @@ python3 "$PATCHER" bindings "$H_FULL/.config/hypr/bindings_partial.lua" >/dev/nu
   || fail "partial bindings.lua did not add togglePlay binding"
 rm -f "$H_FULL/.config/hypr/bindings_partial.lua"
 
-# Idempotent second run produces byte-identical configs
 before_idemp="$(cd "$H_FULL/.config" && find . -type f -exec sha256sum {} + | sort)"
 HOME="$H_FULL" XDG_CONFIG_HOME="$H_FULL/.config" XDG_DATA_HOME="$H_FULL/.local/share" \
   HYPRLAND_INSTANCE_SIGNATURE="test" PATH="$STUB_OK:$PATH" \
-  "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >/dev/null
+  "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >/dev/null 2>&1
 after_idemp="$(cd "$H_FULL/.config" && find . -type f -exec sha256sum {} + | sort)"
 [[ "$before_idemp" == "$after_idemp" ]] || fail "second install was not idempotent"
 assert_no_leftovers "$H_FULL"
@@ -248,12 +317,12 @@ H_OPT="$SANDBOX_ROOT/home_opt"
 mkdir -p "$H_OPT/.config/omarchy"
 HOME="$H_OPT" XDG_CONFIG_HOME="$H_OPT/.config" XDG_DATA_HOME="$H_OPT/.local/share" \
   HYPRLAND_INSTANCE_SIGNATURE="" PATH="$STUB_OK:$PATH" \
-  "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >/dev/null
+  "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >/dev/null 2>&1
 [[ -x "$H_OPT/.local/bin/omatainer" ]] || fail "missing optional configs broke binary install"
 [[ -f "$H_OPT/.config/omarchy/plugins/omatainer/manifest.json" ]] || fail "missing optional configs broke plugin install"
 pass "missing optional configs skipped cleanly"
 
-# 8. JSONC edge cases (empty {}, trailing commas, // and /* in strings, unterminated /*) + shell.json
+# 8. JSONC edge cases + shell.json guard
 H_JSON="$SANDBOX_ROOT/home_json"
 mkdir -p "$H_JSON"
 printf '{\n}\n' > "$H_JSON/empty.jsonc"
@@ -354,13 +423,11 @@ H_RB3="$SANDBOX_ROOT/home_rb_err"
 seed_omarchy_home "$H_RB3"
 STUB_ERR="$SANDBOX_ROOT/stub_err"
 make_stub_bin "$STUB_ERR" 0 0 "preexisting warning"
-# Pre-existing error present before AND after -> succeeds
 HOME="$H_RB3" XDG_CONFIG_HOME="$H_RB3/.config" XDG_DATA_HOME="$H_RB3/.local/share" \
   HYPRLAND_INSTANCE_SIGNATURE="test" PATH="$STUB_ERR:$PATH" \
-  "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >/dev/null
+  "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >/dev/null 2>&1
 pass "pre-existing hyprctl configerrors does not trigger false rollback"
 
-# New error appearing only after reload -> fails and rolls back
 H_RB4="$SANDBOX_ROOT/home_rb_new_err"
 seed_omarchy_home "$H_RB4"
 STUB_NEW_ERR="$SANDBOX_ROOT/stub_new_err"
@@ -398,7 +465,7 @@ after_rb4="$(cd "$H_RB4" && find . -type f -exec sha256sum {} + | sort)"
 assert_no_leftovers "$H_RB4"
 pass "rollback on new hyprctl configerrors + post-rollback hyprctl reload"
 
-# 12. SIGTERM/SIGINT interruption triggers rollback cleanly
+# 12. SIGTERM interruption triggers rollback cleanly (5s stub sleep avoids CI CPU jitter)
 H_INT="$SANDBOX_ROOT/home_int"
 seed_omarchy_home "$H_INT"
 STUB_INT="$SANDBOX_ROOT/stub_int"
@@ -412,7 +479,7 @@ case "${1:-}" in
   configerrors) echo "ok"; exit 0 ;;
   reload)
     : > "$READY_FILE"
-    sleep 1
+    sleep 5
     ;;
 esac
 EOF
@@ -423,7 +490,7 @@ READY_FILE="$READY_FILE" HOME="$H_INT" XDG_CONFIG_HOME="$H_INT/.config" XDG_DATA
   "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >/dev/null 2>&1 &
 inst_pid=$!
 PIDS_TO_REAP+=("$inst_pid")
-for _ in $(seq 1 50); do
+for _ in $(seq 1 100); do
   [[ -f "$READY_FILE" ]] && break
   sleep 0.05
 done
@@ -446,5 +513,827 @@ if command -v qmllint >/dev/null 2>&1; then
   qmllint "$ROOT/plugin/Service.qml" "$ROOT/plugin/BarWidget.qml" >/dev/null || fail "qmllint failed"
   pass "real qmllint"
 fi
+
+# ---------------------------------------------------------------------------
+# New modular tests for v0.1.2 prebuilt installer, packaging & security (14–24)
+# ---------------------------------------------------------------------------
+
+test_vanilla_hyprland_standalone() {
+  local h="$SANDBOX_ROOT/home_vanilla_hypr"
+  local stderr_f="$SANDBOX_ROOT/vanilla_stderr.txt"
+  local stdout_f="$SANDBOX_ROOT/vanilla_stdout.txt"
+  mkdir -p "$h/.config/hypr"
+  printf 'monitor=,preferred,auto,1\n' > "$h/.config/hypr/hyprland.conf"
+
+  HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" \
+    HYPRLAND_INSTANCE_SIGNATURE="" PATH="$h/.local/bin:$NO_PY_BIN" \
+    "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >"$stdout_f" 2>"$stderr_f"
+
+  [[ -x "$h/.local/bin/omatainer" ]] || fail "vanilla Hyprland binary missing"
+  [[ ! -d "$h/.config/omarchy" ]] || fail "vanilla Hyprland falsely created ~/.config/omarchy"
+  [[ ! -e "$h/.config/hypr/apps/omatainer.lua" ]] || fail "vanilla Hyprland falsely installed Omarchy Lua rule"
+  [[ ! -s "$stderr_f" ]] || fail "vanilla Hyprland emitted unexpected stderr warnings: $(cat "$stderr_f")"
+  grep -Fq "installed standalone Linux" "$stdout_f" || fail "vanilla Hyprland missing calm standalone info"
+  assert_no_leftovers "$h"
+  pass "vanilla Hyprland (no Omarchy) installs cleanly as standalone with zero warnings"
+}
+
+test_install_omarchy_binary_flag() {
+  local work="$SANDBOX_ROOT/binary_flag"
+  local h="$work/home"
+  local spaced="$work/dir with space/omatainer"
+  mkdir -p "$h" "$work/dir with space" "$work/adir"
+  cp "$STUB_BIN_ELF" "$spaced"
+  chmod 0755 "$spaced"
+  ln -s "$spaced" "$work/sym_bin"
+  : > "$work/empty_bin"
+
+  # Dry-run with --binary on stripped PATH (no cargo/cc/pkg-config)
+  local dry_out
+  dry_out="$(HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" \
+    PATH="$NO_PY_BIN" \
+    "$FAKE_REPO/scripts/install-omarchy.sh" --bin-only --binary "$spaced" --dry-run)"
+  grep -Fq "would use prebuilt binary" <<< "$dry_out" || fail "--binary --dry-run missing message"
+  [[ ! -e "$h/.local/bin/omatainer" ]] || fail "--binary --dry-run mutated HOME"
+
+  # Relative path + spaces on stripped PATH
+  (cd "$work" && HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" \
+    PATH="$NO_PY_BIN" \
+    "$FAKE_REPO/scripts/install-omarchy.sh" --bin-only --binary "dir with space/omatainer" >/dev/null 2>&1)
+  [[ "$("$h/.local/bin/omatainer" --version)" == "omatainer 0.1.2" ]] || fail "--binary install failed"
+
+  # Negative --binary flag validation & --binary= syntax
+  local eq_dry
+  eq_dry="$(HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" \
+    PATH="$NO_PY_BIN" "$FAKE_REPO/scripts/install-omarchy.sh" --bin-only --binary="$spaced" --dry-run)"
+  grep -Fq "would use prebuilt binary" <<< "$eq_dry" || fail "--binary=<path> --dry-run failed"
+  if HOME="$h" "$FAKE_REPO/scripts/install-omarchy.sh" --binary >/dev/null 2>&1; then fail "missing --binary arg should fail"; fi
+  if HOME="$h" "$FAKE_REPO/scripts/install-omarchy.sh" --binary= --bin-only >/dev/null 2>&1; then fail "empty --binary= should fail"; fi
+  if HOME="$h" "$FAKE_REPO/scripts/install-omarchy.sh" --binary $'/tmp/bad\nbin' --bin-only >/dev/null 2>&1; then fail "newline in --binary should fail"; fi
+  if HOME="$h" "$FAKE_REPO/scripts/install-omarchy.sh" --binary "$work/sym_bin" --bin-only >/dev/null 2>&1; then fail "symlink --binary should fail"; fi
+  if HOME="$h" "$FAKE_REPO/scripts/install-omarchy.sh" --binary "$work/adir" --bin-only >/dev/null 2>&1; then fail "dir --binary should fail"; fi
+  if HOME="$h" "$FAKE_REPO/scripts/install-omarchy.sh" --binary "$work/empty_bin" --bin-only >/dev/null 2>&1; then fail "0-byte --binary should fail"; fi
+  if HOME="$h" "$FAKE_REPO/scripts/install-omarchy.sh" --binary "$work/nope" --bin-only >/dev/null 2>&1; then fail "missing --binary should fail"; fi
+  if HOME="$h" "$FAKE_REPO/scripts/install-omarchy.sh" --binary "$spaced" --skip-build --bin-only >/dev/null 2>&1; then fail "--binary + --skip-build should fail"; fi
+
+  # Smoke test failure: glibc, libasound.so, dynamic loader, AND exit-0 wrong stdout must leave existing binary untouched
+  # and must NOT emit a contradictory "rolling back changes" warning when nothing was written to MANIFEST.
+  local old_hash
+  old_hash="$(sha256sum "$h/.local/bin/omatainer" | awk '{print $1}')"
+  cat > "$work/glibc_fail_bin" <<'EOF'
+#!/usr/bin/env bash
+echo "omatainer: /lib/x86_64-linux-gnu/libc.so.6: version \`GLIBC_2.39' not found" >&2
+exit 127
+EOF
+  chmod 0755 "$work/glibc_fail_bin"
+  local err_out=""
+  err_out="$(HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" \
+    "$FAKE_REPO/scripts/install-omarchy.sh" --bin-only --binary "$work/glibc_fail_bin" 2>&1)" && fail "broken glibc binary should fail"
+  grep -Fq "incompatible with this system's glibc" <<< "$err_out" || fail "missing actionable glibc hint: $err_out"
+  ! grep -Fq "rolling back changes" <<< "$err_out" || fail "contradictory rollback warning emitted before any file mutation: $err_out"
+  [[ "$(sha256sum "$h/.local/bin/omatainer" | awk '{print $1}')" == "$old_hash" ]] || fail "failed smoke test mutated existing binary"
+
+  cat > "$work/alsa_fail_bin" <<'EOF'
+#!/usr/bin/env bash
+echo "omatainer: error while loading shared libraries: libasound.so.2: cannot open shared object file" >&2
+exit 127
+EOF
+  chmod 0755 "$work/alsa_fail_bin"
+  err_out="$(HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" \
+    "$FAKE_REPO/scripts/install-omarchy.sh" --bin-only --binary "$work/alsa_fail_bin" 2>&1)" && fail "missing libasound binary should fail"
+  grep -Fq "missing ALSA runtime library" <<< "$err_out" || fail "missing ALSA hint: $err_out"
+  [[ "$(sha256sum "$h/.local/bin/omatainer" | awk '{print $1}')" == "$old_hash" ]] || fail "alsa failure mutated existing binary"
+
+  cat > "$work/loader_fail_bin" <<'EOF'
+#!/usr/bin/env bash
+echo "omatainer: cannot execute: required file not found" >&2
+exit 127
+EOF
+  chmod 0755 "$work/loader_fail_bin"
+  err_out="$(HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" \
+    "$FAKE_REPO/scripts/install-omarchy.sh" --bin-only --binary "$work/loader_fail_bin" 2>&1)" && fail "missing loader binary should fail"
+  grep -Fq "dynamic loader" <<< "$err_out" || fail "missing dynamic loader hint: $err_out"
+  [[ "$(sha256sum "$h/.local/bin/omatainer" | awk '{print $1}')" == "$old_hash" ]] || fail "loader failure mutated existing binary"
+
+  cat > "$work/bogus_bin" <<'EOF'
+#!/usr/bin/env bash
+echo "not-omatainer 9.9.9"
+exit 0
+EOF
+  chmod 0755 "$work/bogus_bin"
+  if HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" \
+    "$FAKE_REPO/scripts/install-omarchy.sh" --bin-only --binary "$work/bogus_bin" >/dev/null 2>&1; then
+    fail "exit-0 bogus --version binary should fail smoke test"
+  fi
+  [[ "$(sha256sum "$h/.local/bin/omatainer" | awk '{print $1}')" == "$old_hash" ]] || fail "bogus binary mutated existing binary"
+  assert_no_leftovers "$h"
+  pass "--binary edge cases + pre-commit smoke test (glibc hint, bogus stdout, existing binary preserved)"
+}
+
+# Build one shared valid release dist dir using the real scripts/package-release.sh!
+DIST_DIR="$SANDBOX_ROOT/dist_valid"
+mkdir -p "$DIST_DIR"
+THIRD_PARTY_STUB="$SANDBOX_ROOT/THIRD_PARTY_LICENSES.txt"
+printf 'Omatainer Third-Party Licenses Test Fixture\n' > "$THIRD_PARTY_STUB"
+VALID_TARBALL="$(bash "$PACKAGER" --third-party-licenses "$THIRD_PARTY_STUB" "v0.1.2" "x86_64-unknown-linux-gnu" "$STUB_BIN_ELF" "$DIST_DIR")"
+VALID_TARBALL_NAME="$(basename "$VALID_TARBALL")"
+cp "$ROOT_INSTALLER" "$DIST_DIR/install.sh"
+(cd "$DIST_DIR" && LC_ALL=C sha256sum "$VALID_TARBALL_NAME" install.sh > SHA256SUMS)
+
+test_unpacked_tarball_install() {
+  local unpack="$SANDBOX_ROOT/unpacked_test"
+  local h1="$unpack/home1"
+  local h2="$unpack/home2"
+  mkdir -p "$unpack/extract" "$h1" "$h2"
+  tar -xzf "$VALID_TARBALL" -C "$unpack/extract"
+  local pkg_dir="$unpack/extract/omatainer-v0.1.2-x86_64-unknown-linux-gnu"
+
+  # Run ./install.sh --dry-run and real install from a DIFFERENT CWD (/tmp), no cargo/python3
+  (cd /tmp && HOME="$h1" XDG_CONFIG_HOME="$h1/.config" XDG_DATA_HOME="$h1/.local/share" \
+    PATH="$NO_PY_BIN" "$pkg_dir/install.sh" --bin-only --dry-run >/dev/null)
+  [[ ! -e "$h1/.local/bin/omatainer" ]] || fail "unpacked --dry-run mutated HOME"
+
+  (cd /tmp && HOME="$h1" XDG_CONFIG_HOME="$h1/.config" XDG_DATA_HOME="$h1/.local/share" \
+    PATH="$NO_PY_BIN" "$pkg_dir/install.sh" --bin-only >/dev/null 2>&1)
+  [[ "$("$h1/.local/bin/omatainer" --version)" == "omatainer 0.1.2" ]] || fail "unpacked ./install.sh failed"
+  assert_no_leftovers "$h1"
+
+  # Run ./scripts/install-omarchy.sh directly from unpacked dir without flags/cargo
+  (cd /tmp && HOME="$h2" XDG_CONFIG_HOME="$h2/.config" XDG_DATA_HOME="$h2/.local/share" \
+    PATH="$NO_PY_BIN" "$pkg_dir/scripts/install-omarchy.sh" --bin-only >/dev/null 2>&1)
+  [[ "$("$h2/.local/bin/omatainer" --version)" == "omatainer 0.1.2" ]] || fail "unpacked ./scripts/install-omarchy.sh failed"
+  assert_no_leftovers "$h2"
+
+  # Reject symlinked bundled binary inside unpacked dir
+  mv "$pkg_dir/omatainer" "$pkg_dir/omatainer.real"
+  ln -s "$pkg_dir/omatainer.real" "$pkg_dir/omatainer"
+  if HOME="$h2" PATH="$NO_PY_BIN" "$pkg_dir/scripts/install-omarchy.sh" --bin-only >/dev/null 2>&1; then
+    fail "symlinked bundled binary should be rejected"
+  fi
+  pass "scripts/package-release.sh + CWD-independent unpacked tarball install + symlink rejection"
+}
+
+test_install_sh_cli_and_piped() {
+  local out
+  out="$(bash -s -- --help < "$ROOT_INSTALLER")"
+  grep -Fq -- "--bin-only" <<< "$out" || fail "piped --help missing --bin-only"
+  grep -Fq -- "--from-dir" <<< "$out" || fail "piped --help missing --from-dir"
+
+  # Conflicting flags & missing values
+  for bad_args in \
+    "--unknown-flag" \
+    "--version" \
+    "--from-dir" \
+    "--from-source --version v0.1.2" \
+    "--from-source --from-dir $DIST_DIR" \
+    "--from-dir $DIST_DIR --version v0.1.2"; do
+    # shellcheck disable=SC2086
+    if bash "$ROOT_INSTALLER" $bad_args >/dev/null 2>&1; then
+      fail "install.sh should reject args: $bad_args"
+    fi
+  done
+  if bash "$ROOT_INSTALLER" --version --bin-only >/dev/null 2>&1; then fail "--version --bin-only should fail"; fi
+  if bash "$ROOT_INSTALLER" --version= >/dev/null 2>&1; then fail "empty --version= should fail"; fi
+  if bash "$ROOT_INSTALLER" --from-dir= >/dev/null 2>&1; then fail "empty --from-dir= should fail"; fi
+  if OMATAINER_VERSION=v0.1.2 bash "$ROOT_INSTALLER" --from-dir "$DIST_DIR" --dry-run >/dev/null 2>&1; then
+    fail "OMATAINER_VERSION + --from-dir should fail"
+  fi
+
+  # Online --dry-run (default, --version=, and OMATAINER_VERSION) with stub curl on PATH (zero network/HOME mutations)
+  local dry_dl_bin="$SANDBOX_ROOT/dry_dl_bin"
+  mkdir -p "$dry_dl_bin"
+  cp -a "$NO_PY_BIN"/* "$dry_dl_bin/"
+  printf '#!/usr/bin/env bash\necho "curl should not run during --dry-run" >&2; exit 99\n' > "$dry_dl_bin/curl"
+  chmod +x "$dry_dl_bin/curl"
+  local online_dry=""
+  online_dry="$(PATH="$dry_dl_bin" bash "$ROOT_INSTALLER" --dry-run)"
+  grep -Fq "dry-run: would resolve release tag (latest)" <<< "$online_dry" || fail "online --dry-run missing latest preview"
+  online_dry="$(PATH="$dry_dl_bin" bash "$ROOT_INSTALLER" --version=v0.1.2 --dry-run)"
+  grep -Fq "releases/download/v0.1.2/SHA256SUMS" <<< "$online_dry" || fail "--version= --dry-run missing tag URL"
+  online_dry="$(OMATAINER_VERSION=v0.1.2 PATH="$dry_dl_bin" bash "$ROOT_INSTALLER" --dry-run)"
+  grep -Fq "releases/download/v0.1.2/SHA256SUMS" <<< "$online_dry" || fail "OMATAINER_VERSION --dry-run missing tag URL"
+
+  # Dangerous --version inputs
+  local v
+  for v in "../v0.1.2" "v0.1.2/../../evil" "v0.1.2?x=1" "v0.1.2;id" "v0.1.2-.." "v01.2.3" "0.1.2" ""; do
+    if bash "$ROOT_INSTALLER" --version "$v" --dry-run >/dev/null 2>&1; then
+      fail "dangerous --version '$v' should be rejected"
+    fi
+  done
+
+  # --from-source inside fake source checkout (--dry-run + --bin-only)
+  local src_repo="$SANDBOX_ROOT/src_checkout"
+  make_fake_repo "$src_repo"
+  printf '[package]\nname = "omatainer"\nversion = "0.1.2"\n' > "$src_repo/Cargo.toml"
+  local src_bin="$SANDBOX_ROOT/src_stub_bin"
+  make_allowlist_bin "$src_bin" bash dirname basename pwd id getent grep mktemp mkdir cp chmod mv rm stat readlink tr cut find
+  for tool in cargo cc pkg-config; do
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$src_bin/$tool"
+    chmod +x "$src_bin/$tool"
+  done
+  local src_out
+  mkdir -p "$SANDBOX_ROOT/home_src_dry"
+  src_out="$(HOME="$SANDBOX_ROOT/home_src_dry" PATH="$src_bin" \
+    bash "$src_repo/install.sh" --from-source --bin-only --dry-run)"
+  grep -Fq "would run cargo build --release" <<< "$src_out" || fail "--from-source --dry-run did not delegate"
+
+  # --from-source outside checkout (piped stdin) fails cleanly with git clone hint
+  local no_src_err=""
+  no_src_err="$(bash -s -- --from-source < "$ROOT_INSTALLER" 2>&1)" && fail "piped --from-source should fail"
+  grep -Fq "git clone" <<< "$no_src_err" || fail "missing git clone hint on --from-source outside repo"
+
+  # Piped stdin + --from-dir + --bin-only (verifies BASH_SOURCE safe under set -u + read-only --from-dir)
+  local h_pipe="$SANDBOX_ROOT/home_piped"
+  mkdir -p "$h_pipe"
+  HOME="$h_pipe" XDG_CONFIG_HOME="$h_pipe/.config" XDG_DATA_HOME="$h_pipe/.local/share" \
+    PATH="$NO_PY_BIN" bash -s -- --from-dir "$DIST_DIR" --bin-only < "$ROOT_INSTALLER" >/dev/null 2>&1
+  [[ "$("$h_pipe/.local/bin/omatainer" --version)" == "omatainer 0.1.2" ]] || fail "piped --from-dir install failed"
+  [[ -f "$VALID_TARBALL" ]] || fail "--from-dir deleted caller's tarball"
+  assert_no_leftovers "$h_pipe"
+
+  # --from-dir --dry-run zero mutations
+  local h_fdry="$SANDBOX_ROOT/home_fdry"
+  mkdir -p "$h_fdry"
+  HOME="$h_fdry" PATH="$NO_PY_BIN" bash "$ROOT_INSTALLER" --from-dir "$DIST_DIR" --dry-run >/dev/null
+  [[ ! -e "$h_fdry/.local/bin/omatainer" ]] || fail "--from-dir --dry-run mutated HOME"
+
+  # --from-dir full Omarchy install
+  local h_foma="$SANDBOX_ROOT/home_foma"
+  seed_omarchy_home "$h_foma"
+  HOME="$h_foma" XDG_CONFIG_HOME="$h_foma/.config" XDG_DATA_HOME="$h_foma/.local/share" \
+    HYPRLAND_INSTANCE_SIGNATURE="test" PATH="$STUB_OK:$PATH" \
+    bash "$ROOT_INSTALLER" --from-dir "$DIST_DIR" >/dev/null 2>&1
+  [[ "$("$h_foma/.local/bin/omatainer" --version)" == "omatainer 0.1.2" ]] || fail "--from-dir Omarchy install failed"
+  [[ -f "$h_foma/.config/omarchy/plugins/omatainer/manifest.json" ]] || fail "--from-dir Omarchy plugin missing"
+  assert_no_leftovers "$h_foma"
+
+  # --from-dir rejects symlinks inside dir or symlinked dir itself
+  local sym_dir="$SANDBOX_ROOT/dist_with_sym"
+  mkdir -p "$sym_dir"
+  ln -s "$VALID_TARBALL" "$sym_dir/$VALID_TARBALL_NAME"
+  cp "$DIST_DIR/SHA256SUMS" "$sym_dir/SHA256SUMS"
+  if HOME="$h_fdry" bash "$ROOT_INSTALLER" --from-dir "$sym_dir" --bin-only >/dev/null 2>&1; then
+    fail "--from-dir with symlink inside should fail"
+  fi
+  ln -s "$DIST_DIR" "$SANDBOX_ROOT/dist_symlink"
+  if HOME="$h_fdry" bash "$ROOT_INSTALLER" --from-dir "$SANDBOX_ROOT/dist_symlink" --bin-only >/dev/null 2>&1; then
+    fail "symlinked --from-dir should fail"
+  fi
+
+  # POSIX dash check (if dash is installed)
+  if command -v dash >/dev/null 2>&1; then
+    local dash_err=""
+    dash_err="$(dash "$ROOT_INSTALLER" 2>&1)" && fail "dash should fail cleanly"
+    grep -Fq "requires bash" <<< "$dash_err" || fail "dash did not print clear bash-required message: $dash_err"
+  fi
+  pass "install.sh CLI flags, dangerous --version, --from-source, piped bash -s, --from-dir read-only/symlinks"
+}
+
+test_sha256sums_edge_cases() {
+  local work="$SANDBOX_ROOT/sums_cases"
+  local h="$work/home"
+  mkdir -p "$work" "$h"
+  local good_hash
+  good_hash="$(sha256sum "$VALID_TARBALL" | awk '{print $1}')"
+
+  # 1. Missing SHA256SUMS
+  mkdir -p "$work/no_sums"
+  cp "$VALID_TARBALL" "$work/no_sums/"
+  if HOME="$h" bash "$ROOT_INSTALLER" --from-dir "$work/no_sums" --bin-only >/dev/null 2>&1; then
+    fail "missing SHA256SUMS should fail"
+  fi
+
+  # 2. Empty / missing target entry
+  mkdir -p "$work/empty_sums"
+  cp "$VALID_TARBALL" "$work/empty_sums/"
+  printf '%s  install.sh\n' "$good_hash" > "$work/empty_sums/SHA256SUMS"
+  if HOME="$h" bash "$ROOT_INSTALLER" --from-dir "$work/empty_sums" --bin-only >/dev/null 2>&1; then
+    fail "SHA256SUMS missing tarball entry should fail"
+  fi
+
+  # 3. Corrupted tarball / hash mismatch
+  mkdir -p "$work/bad_hash"
+  cp "$VALID_TARBALL" "$work/bad_hash/"
+  printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "$VALID_TARBALL_NAME" > "$work/bad_hash/SHA256SUMS"
+  if HOME="$h" bash "$ROOT_INSTALLER" --from-dir "$work/bad_hash" --bin-only >/dev/null 2>&1; then
+    fail "SHA-256 mismatch should fail"
+  fi
+
+  # 4. Malformed line (non-64-hex)
+  mkdir -p "$work/malformed"
+  cp "$VALID_TARBALL" "$work/malformed/"
+  printf 'notahash  %s\n' "$VALID_TARBALL_NAME" > "$work/malformed/SHA256SUMS"
+  if HOME="$h" bash "$ROOT_INSTALLER" --from-dir "$work/malformed" --bin-only >/dev/null 2>&1; then
+    fail "malformed SHA256SUMS line should fail"
+  fi
+
+  # 5. Duplicate matching entries
+  mkdir -p "$work/dup"
+  cp "$VALID_TARBALL" "$work/dup/"
+  printf '%s  %s\n%s  %s\n' "$good_hash" "$VALID_TARBALL_NAME" "$good_hash" "$VALID_TARBALL_NAME" > "$work/dup/SHA256SUMS"
+  if HOME="$h" bash "$ROOT_INSTALLER" --from-dir "$work/dup" --bin-only >/dev/null 2>&1; then
+    fail "duplicate SHA256SUMS entries should fail"
+  fi
+
+  # 6. Substring collisions (evil-omatainer-... and .bak)
+  mkdir -p "$work/substr"
+  cp "$VALID_TARBALL" "$work/substr/"
+  printf '%s  evil-%s\n%s  %s.bak\n' "$good_hash" "$VALID_TARBALL_NAME" "$good_hash" "$VALID_TARBALL_NAME" > "$work/substr/SHA256SUMS"
+  if HOME="$h" bash "$ROOT_INSTALLER" --from-dir "$work/substr" --bin-only >/dev/null 2>&1; then
+    fail "substring collision SHA256SUMS should fail"
+  fi
+
+  # 7. Valid CRLF + binary-mode '*filename' + extra install.sh entry succeeds
+  mkdir -p "$work/crlf"
+  cp "$VALID_TARBALL" "$work/crlf/"
+  printf '%s *%s\r\n%s  install.sh\r\n' "$good_hash" "$VALID_TARBALL_NAME" "$good_hash" > "$work/crlf/SHA256SUMS"
+  HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" \
+    PATH="$NO_PY_BIN" bash "$ROOT_INSTALLER" --from-dir "$work/crlf" --bin-only >/dev/null 2>&1
+  [[ "$("$h/.local/bin/omatainer" --version)" == "omatainer 0.1.2" ]] || fail "CRLF/*filename SHA256SUMS should succeed"
+
+  # 7b. Oversized SHA256SUMS (> 65536 bytes) rejected fail-closed
+  mkdir -p "$work/oversized"
+  cp "$VALID_TARBALL" "$work/oversized/"
+  python3 -c 'import sys; sys.stdout.write((sys.argv[1] + "  " + sys.argv[2] + "\n") * 700)' "$good_hash" "$VALID_TARBALL_NAME" > "$work/oversized/SHA256SUMS"
+  if HOME="$h" bash "$ROOT_INSTALLER" --from-dir "$work/oversized" --bin-only >/dev/null 2>&1; then
+    fail "oversized SHA256SUMS should fail closed"
+  fi
+
+  # 8. shasum -a 256 fallback (no sha256sum) AND hard fail when neither exists
+  local shasum_bin="$work/shasum_only_bin"
+  local real_sha256sum
+  real_sha256sum="$(command -v sha256sum)"
+  make_allowlist_bin "$shasum_bin" bash dirname basename pwd id getent grep mktemp mkdir cp chmod mv rm rmdir stat readlink tr cut find awk sed tar gzip cmp uname wc head tail
+  cat > "$shasum_bin/shasum" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "-a" && "\${2:-}" == "256" ]]; then
+  exec "$real_sha256sum"
+fi
+exit 1
+EOF
+  chmod +x "$shasum_bin/shasum"
+  local h2="$work/home_shasum"
+  mkdir -p "$h2"
+  HOME="$h2" XDG_CONFIG_HOME="$h2/.config" XDG_DATA_HOME="$h2/.local/share" \
+    PATH="$shasum_bin" bash "$ROOT_INSTALLER" --from-dir "$DIST_DIR" --bin-only >/dev/null 2>&1
+  [[ -x "$h2/.local/bin/omatainer" ]] || fail "shasum fallback failed"
+
+  rm -f "$shasum_bin/shasum"
+  if HOME="$h2" PATH="$shasum_bin" bash "$ROOT_INSTALLER" --from-dir "$DIST_DIR" --bin-only >/dev/null 2>&1; then
+    fail "missing both sha256sum and shasum should fail closed"
+  fi
+  assert_no_leftovers "$h"
+  assert_no_leftovers "$h2"
+  pass "SHA256SUMS edge cases (missing, mismatch, malformed, dupes, substring, CRLF/*, shasum fallback, no-hasher)"
+}
+
+test_tarball_security() {
+  local work="$SANDBOX_ROOT/tar_sec"
+  local h="$work/home"
+  local outside="$work/outside_target"
+  mkdir -p "$work" "$h" "$outside"
+
+  # Craft malicious archives in Python with VALID SHA256SUMS so tar validation is exercised directly!
+  python3 - "$work" "$outside" "$VALID_TARBALL_NAME" <<'PY'
+import hashlib, io, sys, tarfile
+from pathlib import Path
+
+work = Path(sys.argv[1])
+outside = sys.argv[2]
+tb_name = sys.argv[3]
+stem = tb_name[:-len(".tar.gz")]
+
+def write_case(case_name, builder):
+    cdir = work / case_name
+    cdir.mkdir(parents=True, exist_ok=True)
+    tb = cdir / tb_name
+    builder(tb)
+    digest = hashlib.sha256(tb.read_bytes()).hexdigest()
+    (cdir / "SHA256SUMS").write_text(f"{digest}  {tb_name}\n")
+
+def add_file(tf, name, data=b"x", mode=0o644):
+    ti = tarfile.TarInfo(name)
+    ti.size = len(data)
+    ti.mode = mode
+    tf.addfile(ti, io.BytesIO(data))
+
+# 1. Symlinked file
+def c_symlink(tb):
+    with tarfile.open(tb, "w:gz") as tf:
+        ti = tarfile.TarInfo(f"{stem}/omatainer")
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = "/etc/passwd"
+        tf.addfile(ti)
+
+# 2. Directory symlink escape
+def c_dir_symlink(tb):
+    with tarfile.open(tb, "w:gz") as tf:
+        ti = tarfile.TarInfo(f"{stem}/escape")
+        ti.type = tarfile.SYMTYPE
+        ti.linkname = outside
+        tf.addfile(ti)
+        add_file(tf, f"{stem}/escape/pwned", b"pwn")
+
+# 3. Hardlink
+def c_hardlink(tb):
+    with tarfile.open(tb, "w:gz") as tf:
+        add_file(tf, f"{stem}/omatainer", b"bin", 0o755)
+        ti = tarfile.TarInfo(f"{stem}/hl")
+        ti.type = tarfile.LNKTYPE
+        ti.linkname = f"{stem}/omatainer"
+        tf.addfile(ti)
+
+# 4. Absolute path
+def c_abs(tb):
+    with tarfile.open(tb, "w:gz") as tf:
+        add_file(tf, "/tmp/omatainer_abs_evil", b"evil")
+
+# 5. Mid-path traversal
+def c_trav(tb):
+    with tarfile.open(tb, "w:gz") as tf:
+        add_file(tf, f"{stem}/../../evil", b"evil")
+
+# 6. Duplicate member paths
+def c_dup(tb):
+    with tarfile.open(tb, "w:gz") as tf:
+        add_file(tf, f"{stem}/omatainer", b"first", 0o755)
+        add_file(tf, f"{stem}/omatainer", b"second", 0o755)
+
+# 7. Corrupt non-gzip archive
+def c_corrupt(tb):
+    tb.write_bytes(b"not a gzip archive at all\n")
+
+# 8. Incomplete tarball (missing binary & installer)
+def c_incomplete(tb):
+    with tarfile.open(tb, "w:gz") as tf:
+        add_file(tf, f"{stem}/README.md", b"hello")
+
+# 9. Setuid bit
+def c_setuid(tb):
+    with tarfile.open(tb, "w:gz") as tf:
+        add_file(tf, f"{stem}/omatainer", b"bin", 0o4755)
+
+# 10. Unexpected top-level root dir
+def c_wrong_root(tb):
+    with tarfile.open(tb, "w:gz") as tf:
+        add_file(tf, "wrong-root/omatainer", b"bin", 0o755)
+
+# 11. Mid-path /./ duplicate bypass attempt
+def c_dot_dup(tb):
+    with tarfile.open(tb, "w:gz") as tf:
+        add_file(tf, f"{stem}/omatainer", b"first", 0o755)
+        add_file(tf, f"{stem}/./omatainer", b"second", 0o755)
+
+for name, fn in [
+    ("symlink", c_symlink),
+    ("dir_symlink", c_dir_symlink),
+    ("hardlink", c_hardlink),
+    ("abs_path", c_abs),
+    ("traversal", c_trav),
+    ("duplicate", c_dup),
+    ("corrupt", c_corrupt),
+    ("incomplete", c_incomplete),
+    ("setuid", c_setuid),
+    ("wrong_root", c_wrong_root),
+    ("dot_dup", c_dot_dup),
+]:
+    write_case(name, fn)
+PY
+
+  local cname
+  for cname in symlink dir_symlink hardlink abs_path traversal duplicate corrupt incomplete setuid wrong_root dot_dup; do
+    if HOME="$h" XDG_CONFIG_HOME="$h/.config" XDG_DATA_HOME="$h/.local/share" \
+      PATH="$NO_PY_BIN" bash "$ROOT_INSTALLER" --from-dir "$work/$cname" --bin-only >/dev/null 2>&1; then
+      fail "malicious/invalid tarball case '$cname' was NOT rejected"
+    fi
+    [[ ! -e "$outside/pwned" ]] || fail "dir_symlink case wrote outside sandbox!"
+    [[ ! -e "$h/.local/bin/omatainer" ]] || fail "case '$cname' mutated HOME"
+    assert_no_leftovers "$h"
+  done
+  pass "tarball security (symlink, dir-symlink escape, hardlink, abs path, traversal, duplicate, corrupt, incomplete)"
+}
+
+test_downloader_stubs_and_signals() {
+  local work="$SANDBOX_ROOT/dl_tests"
+  local base_bin="$work/base_bin"
+  mkdir -p "$work" "$base_bin"
+  make_allowlist_bin "$base_bin" bash dirname basename pwd id getent grep mktemp mkdir cp chmod mv rm rmdir stat readlink tr cut find awk sed tar gzip sha256sum cmp uname wc head tail sleep kill
+
+  # 1. Stub curl: default latest + explicit --version + logged URLs + version mismatch
+  local curl_bin="$work/curl_bin"
+  local curl_log="$work/curl.log"
+  mkdir -p "$curl_bin"
+  cp -a "$base_bin"/* "$curl_bin/"
+  cat > "$curl_bin/curl" <<EOF
+#!/usr/bin/env bash
+out_file=""
+write_out=""
+url=""
+proto=""
+proto_redir=""
+tlsv12=0
+max_fs=""
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    -o) out_file="\$2"; shift 2 ;;
+    -w) write_out="\$2"; shift 2 ;;
+    --proto) proto="\$2"; shift 2 ;;
+    --proto-redir) proto_redir="\$2"; shift 2 ;;
+    --tlsv1.2) tlsv12=1; shift ;;
+    --max-filesize) max_fs="\$2"; shift 2 ;;
+    --max-redirs|--connect-timeout|--max-time|--speed-limit|--speed-time|--retry|--retry-delay) shift 2 ;;
+    --) shift; url="\$1"; break ;;
+    -*) shift ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+if [[ "\$proto" != "=https" || "\$proto_redir" != "=https" || "\$tlsv12" -ne 1 ]]; then
+  echo "curl stub error: missing HTTPS/TLSv1.2 flags (proto=\$proto proto_redir=\$proto_redir tlsv12=\$tlsv12)" >&2
+  exit 97
+fi
+if [[ "\$url" == */SHA256SUMS && -z "\$max_fs" ]]; then
+  echo "curl stub error: missing --max-filesize on SHA256SUMS" >&2
+  exit 96
+fi
+echo "\$url" >> "$curl_log"
+if [[ -n "\${STUB_CURL_READY:-}" ]]; then
+  : > "\$STUB_CURL_READY"
+  sleep 5
+fi
+if [[ "\${STUB_CURL_FAIL_ON:-}" != "" && "\$url" == *"\$STUB_CURL_FAIL_ON"* ]]; then
+  if [[ -n "\$out_file" ]]; then printf 'partial' > "\$out_file"; fi
+  echo "simulated 404" >&2
+  exit 22
+fi
+if [[ "\$url" == */releases/latest ]]; then
+  printf 'https://github.com/michaelmonetized/omatainer/releases/tag/v0.1.2'
+  exit 0
+fi
+if [[ "\$url" == */SHA256SUMS ]]; then
+  if [[ -n "\${STUB_SUMS_OVERRIDE:-}" ]]; then
+    cp "\$STUB_SUMS_OVERRIDE" "\$out_file"
+  else
+    cp "$DIST_DIR/SHA256SUMS" "\$out_file"
+  fi
+  exit 0
+fi
+if [[ "\$url" == */$VALID_TARBALL_NAME ]]; then
+  cp "$VALID_TARBALL" "\$out_file"
+  exit 0
+fi
+exit 22
+EOF
+  chmod +x "$curl_bin/curl"
+
+  local h_c1="$work/home_curl_latest"
+  local h_c2="$work/home_curl_ver"
+  mkdir -p "$h_c1" "$h_c2"
+  HOME="$h_c1" XDG_CONFIG_HOME="$h_c1/.config" XDG_DATA_HOME="$h_c1/.local/share" \
+    PATH="$curl_bin" bash "$ROOT_INSTALLER" --bin-only >/dev/null 2>&1
+  [[ "$("$h_c1/.local/bin/omatainer" --version)" == "omatainer 0.1.2" ]] || fail "stub curl latest failed"
+  grep -Fq "/releases/latest" "$curl_log" || fail "curl did not resolve /releases/latest"
+  grep -Fq "/releases/download/v0.1.2/SHA256SUMS" "$curl_log" || fail "curl did not fetch pinned SHA256SUMS"
+  grep -Fq "/releases/download/v0.1.2/$VALID_TARBALL_NAME" "$curl_log" || fail "curl did not fetch pinned tarball"
+  assert_no_leftovers "$h_c1"
+
+  : > "$curl_log"
+  HOME="$h_c2" XDG_CONFIG_HOME="$h_c2/.config" XDG_DATA_HOME="$h_c2/.local/share" \
+    PATH="$curl_bin" bash "$ROOT_INSTALLER" --version v0.1.2 --bin-only >/dev/null 2>&1
+  ! grep -Fq "/releases/latest" "$curl_log" || fail "--version should not hit /releases/latest"
+  assert_no_leftovers "$h_c2"
+
+  # Fail on SHA256SUMS and fail on tarball after partial write -> zero leftovers
+  local h_cfail="$work/home_curl_fail"
+  mkdir -p "$h_cfail"
+  if STUB_CURL_FAIL_ON="SHA256SUMS" HOME="$h_cfail" PATH="$curl_bin" bash "$ROOT_INSTALLER" --version v0.1.2 --bin-only >/dev/null 2>&1; then
+    fail "SHA256SUMS fetch failure should fail"
+  fi
+  assert_no_leftovers "$h_cfail"
+  if STUB_CURL_FAIL_ON="$VALID_TARBALL_NAME" HOME="$h_cfail" PATH="$curl_bin" bash "$ROOT_INSTALLER" --version v0.1.2 --bin-only >/dev/null 2>&1; then
+    fail "tarball fetch failure should fail"
+  fi
+  [[ ! -e "$h_cfail/.local/bin/omatainer" ]] || fail "failed download mutated HOME"
+  assert_no_leftovers "$h_cfail"
+
+  # Tag downgrade mismatch inside SHA256SUMS when --version v0.1.3 requested
+  if HOME="$h_cfail" PATH="$curl_bin" bash "$ROOT_INSTALLER" --version v0.1.3 --bin-only >/dev/null 2>&1; then
+    fail "version mismatch in SHA256SUMS should fail closed"
+  fi
+  assert_no_leftovers "$h_cfail"
+
+  # SIGTERM during install.sh download cleans TMPDIR
+  local dl_ready="$work/dl_ready"
+  STUB_CURL_READY="$dl_ready" HOME="$h_cfail" PATH="$curl_bin" \
+    bash "$ROOT_INSTALLER" --version v0.1.2 --bin-only >/dev/null 2>&1 &
+  local dl_pid=$!
+  PIDS_TO_REAP+=("$dl_pid")
+  for _ in $(seq 1 100); do
+    [[ -f "$dl_ready" ]] && break
+    sleep 0.05
+  done
+  [[ -f "$dl_ready" ]] || fail "SIGTERM download test never reached curl"
+  kill -TERM "$dl_pid" 2>/dev/null || true
+  if wait "$dl_pid"; then fail "SIGTERM install.sh should exit non-zero"; fi
+  assert_no_leftovers "$h_cfail"
+
+  # 2. Stub wget (NO curl): tests 302 relative & case-insensitive HTTPS redirect AND rejects HTTP downgrade
+  local wget_bin="$work/wget_bin"
+  mkdir -p "$wget_bin"
+  cp -a "$base_bin"/* "$wget_bin/"
+  cat > "$wget_bin/wget" <<EOF
+#!/usr/bin/env bash
+out_file=""
+url=""
+max_redir_zero=0
+tls12=0
+while [[ \$# -gt 0 ]]; do
+  case "\$1" in
+    -O) out_file="\$2"; shift 2 ;;
+    --max-redirect=0) max_redir_zero=1; shift ;;
+    --secure-protocol=TLSv1_2) tls12=1; shift ;;
+    --) shift; url="\$1"; break ;;
+    -*) shift ;;
+    *) url="\$1"; shift ;;
+  esac
+done
+if [[ "\$max_redir_zero" -ne 1 || "\$tls12" -ne 1 ]]; then
+  echo "wget stub error: missing --max-redirect=0 or --secure-protocol=TLSv1_2" >&2
+  exit 95
+fi
+if [[ "\${STUB_WGET_DOWNGRADE:-0}" == "1" ]]; then
+  printf '  HTTP/1.1 302 Found\r\n  location: http://insecure.example.com/evil.tar.gz\r\n' >&2
+  exit 8
+fi
+if [[ "\$url" == */releases/latest ]]; then
+  printf '  HTTP/2 302 \r\n  location: /michaelmonetized/omatainer/releases/tag/v0.1.2\r\n' >&2
+  exit 8
+fi
+if [[ "\$url" == */SHA256SUMS ]]; then
+  printf '  HTTP/1.1 302 Found\r\n  Location: https://cdn.example.com/sums\r\n' >&2
+  exit 8
+fi
+if [[ "\$url" == "https://cdn.example.com/sums" ]]; then
+  printf '  HTTP/1.1 200 OK\r\n' >&2
+  cp "$DIST_DIR/SHA256SUMS" "\$out_file"
+  exit 0
+fi
+if [[ "\$url" == */$VALID_TARBALL_NAME ]]; then
+  printf '  HTTP/1.1 200 OK\r\n' >&2
+  cp "$VALID_TARBALL" "\$out_file"
+  exit 0
+fi
+printf '  HTTP/1.1 404 Not Found\r\n' >&2
+exit 8
+EOF
+  chmod +x "$wget_bin/wget"
+
+  local h_w="$work/home_wget"
+  mkdir -p "$h_w"
+  HOME="$h_w" XDG_CONFIG_HOME="$h_w/.config" XDG_DATA_HOME="$h_w/.local/share" \
+    PATH="$wget_bin" bash "$ROOT_INSTALLER" --bin-only >/dev/null 2>&1
+  [[ "$("$h_w/.local/bin/omatainer" --version)" == "omatainer 0.1.2" ]] || fail "wget fallback failed"
+  assert_no_leftovers "$h_w"
+
+  local h_wd="$work/home_wget_down"
+  mkdir -p "$h_wd"
+  if STUB_WGET_DOWNGRADE=1 HOME="$h_wd" PATH="$wget_bin" bash "$ROOT_INSTALLER" --version v0.1.2 --bin-only >/dev/null 2>&1; then
+    fail "wget HTTPS->HTTP redirect downgrade MUST fail closed"
+  fi
+  assert_no_leftovers "$h_wd"
+
+  # 3. No downloader (neither curl nor wget)
+  if HOME="$h_wd" PATH="$base_bin" bash "$ROOT_INSTALLER" --bin-only >/dev/null 2>&1; then
+    fail "missing curl and wget should fail cleanly"
+  fi
+  assert_no_leftovers "$h_wd"
+  pass "offline downloader tests (curl latest/--version/fail/SIGTERM, wget HTTPS redirects + HTTP downgrade block, no-downloader)"
+}
+
+test_os_arch_detection() {
+  local work="$SANDBOX_ROOT/arch_tests"
+  local h="$work/home"
+  mkdir -p "$work" "$h"
+
+  local arm_bin="$work/arm_bin"
+  mkdir -p "$arm_bin"
+  cp -a "$NO_PY_BIN"/* "$arm_bin/"
+  rm -f -- "$arm_bin/uname"
+  cat > "$arm_bin/uname" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -s) echo "Linux" ;;
+  -m) echo "aarch64" ;;
+  *) echo "Linux" ;;
+esac
+EOF
+  chmod +x "$arm_bin/uname"
+
+  local arm_err=""
+  arm_err="$(HOME="$h" PATH="$arm_bin" bash "$ROOT_INSTALLER" --from-dir "$DIST_DIR" --bin-only 2>&1)" && fail "aarch64 prebuilt should fail"
+  grep -Fq "aarch64" <<< "$arm_err" || fail "aarch64 error missing detected arch"
+  grep -Fq "Build from source" <<< "$arm_err" || fail "aarch64 error missing source-build hint"
+  assert_no_leftovers "$h"
+
+  # --from-source --dry-run must NOT be blocked on aarch64 (self-contained fixture)
+  local src_repo="$work/src_checkout"
+  make_fake_repo "$src_repo"
+  printf '[package]\nname = "omatainer"\nversion = "0.1.2"\n' > "$src_repo/Cargo.toml"
+  for tool in cargo cc pkg-config; do
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$arm_bin/$tool"
+    chmod +x "$arm_bin/$tool"
+  done
+  HOME="$h" PATH="$arm_bin" bash "$src_repo/install.sh" --from-source --bin-only --dry-run >/dev/null
+
+  # Non-Linux OS (Darwin) rejected cleanly
+  cat > "$arm_bin/uname" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  -s) echo "Darwin" ;;
+  -m) echo "x86_64" ;;
+  *) echo "Darwin" ;;
+esac
+EOF
+  chmod +x "$arm_bin/uname"
+  if HOME="$h" PATH="$arm_bin" bash "$ROOT_INSTALLER" --from-dir "$DIST_DIR" --bin-only >/dev/null 2>&1; then
+    fail "Darwin OS should be rejected"
+  fi
+  assert_no_leftovers "$h"
+  pass "OS/arch detection (aarch64 rejected w/ hint, --from-source allowed, Darwin rejected)"
+}
+
+test_delegated_rollback() {
+  local work="$SANDBOX_ROOT/del_rb"
+  local h1="$work/home_plugin_fail"
+  local h2="$work/home_reload_fail"
+  seed_omarchy_home "$h1"
+  seed_omarchy_home "$h2"
+  printf 'old-bin-1' > "$h1/.local/bin/omatainer"
+  chmod 0755 "$h1/.local/bin/omatainer"
+  printf 'old-bin-2' > "$h2/.local/bin/omatainer"
+  chmod 0755 "$h2/.local/bin/omatainer"
+
+  local before1 before2 after1 after2
+  before1="$(cd "$h1" && find . -type f -exec sha256sum {} + | sort)"
+  if HOME="$h1" XDG_CONFIG_HOME="$h1/.config" XDG_DATA_HOME="$h1/.local/share" \
+    HYPRLAND_INSTANCE_SIGNATURE="test" PATH="$STUB_BAD_PLUGIN:$PATH" \
+    bash "$ROOT_INSTALLER" --from-dir "$DIST_DIR" >/dev/null 2>&1; then
+    fail "delegated plugin validate failure should fail"
+  fi
+  after1="$(cd "$h1" && find . -type f -exec sha256sum {} + | sort)"
+  [[ "$before1" == "$after1" ]] || fail "delegated plugin rollback did not restore byte-for-byte"
+  assert_no_leftovers "$h1"
+
+  before2="$(cd "$h2" && find . -type f -exec sha256sum {} + | sort)"
+  if HOME="$h2" XDG_CONFIG_HOME="$h2/.config" XDG_DATA_HOME="$h2/.local/share" \
+    HYPRLAND_INSTANCE_SIGNATURE="test" PATH="$STUB_BAD_RELOAD:$PATH" \
+    bash "$ROOT_INSTALLER" --from-dir "$DIST_DIR" >/dev/null 2>&1; then
+    fail "delegated hyprctl reload failure should fail"
+  fi
+  after2="$(cd "$h2" && find . -type f -exec sha256sum {} + | sort)"
+  [[ "$before2" == "$after2" ]] || fail "delegated reload rollback did not restore byte-for-byte"
+  assert_no_leftovers "$h2"
+
+  # Delegated SIGTERM forwarding (CHILD_PID): interrupt install.sh while child install-omarchy.sh is in hyprctl reload
+  local h3="$work/home_sigterm"
+  local del_ready="$work/del_ready"
+  seed_omarchy_home "$h3"
+  printf 'old-bin-3' > "$h3/.local/bin/omatainer"
+  chmod 0755 "$h3/.local/bin/omatainer"
+  local before3 after3
+  before3="$(cd "$h3" && find . -type f -exec sha256sum {} + | sort)"
+  READY_FILE="$del_ready" HOME="$h3" XDG_CONFIG_HOME="$h3/.config" XDG_DATA_HOME="$h3/.local/share" \
+    HYPRLAND_INSTANCE_SIGNATURE="test" PATH="$STUB_INT:$PATH" \
+    bash "$ROOT_INSTALLER" --from-dir "$DIST_DIR" >/dev/null 2>&1 &
+  local del_pid=$!
+  PIDS_TO_REAP+=("$del_pid")
+  for _ in $(seq 1 100); do
+    [[ -f "$del_ready" ]] && break
+    sleep 0.05
+  done
+  [[ -f "$del_ready" ]] || fail "delegated SIGTERM test never reached hyprctl reload"
+  kill -TERM "$del_pid" 2>/dev/null || true
+  if wait "$del_pid"; then fail "interrupted delegated install.sh should exit non-zero"; fi
+  after3="$(cd "$h3" && find . -type f -exec sha256sum {} + | sort)"
+  [[ "$before3" == "$after3" ]] || fail "delegated SIGTERM rollback did not restore byte-for-byte"
+  assert_no_leftovers "$h3"
+  pass "delegated rollback (plugin fail, reload fail, SIGTERM CHILD_PID forwarding + empty TMPDIR)"
+}
+
+test_release_helper_scripts() {
+  python3 "$ROOT/scripts/render-release-notes.py" --self-test >/dev/null
+  python3 "$ROOT/scripts/check-release-integrity.py" --root "$ROOT" >/dev/null
+  pass "render-release-notes.py self-test + check-release-integrity.py"
+}
+
+test_vanilla_hyprland_standalone
+test_install_omarchy_binary_flag
+test_unpacked_tarball_install
+test_install_sh_cli_and_piped
+test_sha256sums_edge_cases
+test_tarball_security
+test_downloader_stubs_and_signals
+test_os_arch_detection
+test_delegated_rollback
+test_release_helper_scripts
 
 echo "ALL INSTALLER TESTS PASSED"

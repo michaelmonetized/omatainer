@@ -1,17 +1,21 @@
 # omatainer
 
-**Open-source Linux DAW, 8×8 clip launcher, 16-pad sampler, and dual-deck live DJ software written in Rust** — built for PipeWire/ALSA audio, USB class-compliant MIDI controllers, and native Omarchy / Hyprland integration (or standalone Linux desktops).
+**Open-source Linux DAW, 8×8 clip launcher, 16-pad sampler, and dual-deck Linux DJ software written in Rust** — built for PipeWire/ALSA audio, USB class-compliant MIDI controllers, Wayland/X11 desktops, and optional Omarchy / Hyprland integration.
 
-![Omatainer main Linux DAW and dual-deck DJ desktop window showing Decks A and B with spinning platters and 3-band vertical waveforms, crossfader, 16-pad sampler, track crate with built-in stems, 8x8 session clip grid, and top status bar](docs/screenshots/omatainer-main.png)
+[Latest Release (Linux x86_64 binary + SHA256SUMS)](https://github.com/michaelmonetized/omatainer/releases/latest) · [Changelog](CHANGELOG.md) · [License (MIT)](LICENSE)
 
-*Main workspace (`v0.1.1`): dual DJ decks with 3-band vertical waveforms, 16-pad sampler, searchable crate, 8×8 session clip launcher, and live transport/audio status bar.*
+![Omatainer main Linux DAW and dual-deck DJ desktop window showing Decks A and B with spinning platters and 3-band waveforms, crossfader, 16-pad sampler, track crate with built-in stems, 8x8 session clip grid, and top status bar](docs/screenshots/omatainer-main.png)
+
+*Main workspace (`v0.1.x`): dual DJ decks with 3-band vertical waveforms, 16-pad sampler, searchable crate, 8×8 session clip launcher, and live transport/audio status bar.*
 
 ```bash
-git clone https://github.com/michaelmonetized/omatainer.git
-cd omatainer
-./scripts/install-omarchy.sh              # Omarchy + Hyprland + Quickshell bar chip
-# On any other Linux desktop, run: ./scripts/install-omarchy.sh --bin-only
+tmp="$(mktemp -d)" && \
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://github.com/michaelmonetized/omatainer/releases/latest/download/install.sh > "$tmp/install.sh" && \
+  bash "$tmp/install.sh"
+rm -rf "$tmp"
 ```
+
+**64-bit Intel/AMD Linux (`x86_64`) · No Rust toolchain, no `sudo`, no `git clone` required.** Works out of the box on Ubuntu 22.04+, Debian 12+, Pop!_OS 22.04+, Linux Mint 21+, Fedora 36+, Arch Linux, and Omarchy (auto-detects Omarchy bar/Hyprland integration). Prefer to inspect first? Read [install.sh](install.sh), use [manual release archive verification](#quickstart-linux--omarchy), pass `--dry-run`, or [build from source](#build-from-source-arm64-older-distros-or-developers).
 
 ## Contents
 
@@ -19,7 +23,8 @@ cd omatainer
 - [Workspace Regions](#workspace-regions)
 - [Controls & Shortcuts](#controls--shortcuts)
 - [Per-Track & Scene FX Rack](#per-track--scene-fx-rack)
-- [Shipped in v0.1.1 vs Roadmap (PR #500+)](#shipped-in-v011-vs-roadmap-pr-500)
+- [Omarchy Bar Widget](#omarchy-bar-widget)
+- [Current Release (v0.1.x) vs Roadmap (PR #500+)](#current-release-v01x-vs-roadmap-pr-500)
 - [Supported USB MIDI Controllers](#supported-usb-midi-controllers)
 - [CLI & Unix Socket IPC](#cli--unix-socket-ipc)
 - [Troubleshooting](#troubleshooting)
@@ -27,38 +32,127 @@ cd omatainer
 
 ## Quickstart (Linux & Omarchy)
 
-### 1. Prerequisites
+### 1. Install Prebuilt Binary (64-bit Intel/AMD Linux — No Rust Required)
 
-You need a Rust toolchain (`cargo`), a C compiler (`cc`), `pkg-config`, and ALSA development headers (PipeWire's ALSA compatibility works out of the box):
+The prebuilt Linux `x86_64` binary works out of the box on **Ubuntu 22.04+, Debian 12+, Pop!_OS 22.04+, Linux Mint 21+, Fedora 36+, Arch Linux, and Omarchy** (glibc 2.35+). The installer downloads the ready-to-run app archive and automatically checks its download fingerprint (SHA-256) against the GitHub Release `SHA256SUMS` manifest over HTTPS to confirm the file was not corrupted or tampered with.
 
-| Distro | Install command |
+**Omarchy or auto-detected standalone Linux (recommended):**
+
+```bash
+tmp="$(mktemp -d)" && \
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://github.com/michaelmonetized/omatainer/releases/latest/download/install.sh > "$tmp/install.sh" && \
+  bash "$tmp/install.sh"
+rm -rf "$tmp"
+```
+
+- On **Omarchy**, this installs `~/.local/bin/omatainer`, the desktop launcher/icon, the Quickshell bar widget, Hyprland window rules/keybinds, and the live theme-reload hook transactionally (with automatic rollback on error).
+- On **any other Linux desktop** (GNOME, KDE, Sway, vanilla Hyprland, X11/Wayland), this installs `~/.local/bin/omatainer`, the `.desktop` app launcher, the icon, and `~/.config/omatainer/` cleanly with no Python, Hyprland, or Omarchy files touched.
+
+**Force standalone desktop install (binary + app launcher + icon only):**
+
+```bash
+tmp="$(mktemp -d)" && \
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://github.com/michaelmonetized/omatainer/releases/latest/download/install.sh > "$tmp/install.sh" && \
+  bash "$tmp/install.sh" --bin-only
+rm -rf "$tmp"
+```
+
+**Upgrading from `v0.1.1` (or any earlier install):** Re-run the install command above — it fetches the latest installer, updates `~/.local/bin/omatainer` atomically in place, and preserves existing Omarchy/Hyprland configuration. Restart any open Omatainer window afterward to switch to the new version.
+
+### 2. Make Sound in 10 Seconds (No Files Needed)
+
+1. Open **Omatainer** from your desktop application menu (or run `omatainer` in a terminal, or press **`SUPER+O`** on Omarchy). The default session loads a 4-track house sketch (*House Kit*, *Bassline*, *Stab*, *Pad*) and preloads built-in drum and harmony stems onto Decks A and B.
+2. Press **`SPACE`** (or click **PLAY** in the top bar) to start the session. Press **`1`** or **`2`** to switch scenes.
+3. Click either platter (or press **`Q`** / **`P`**) to play Decks A and B, drag the crossfader (or press **`[`** / **`]`**), play the 16 sampler pads, or drag and drop `.wav`, `.mp3`, `.flac`, `.ogg`, `.aiff`, `.m4a`, or `.aac` tracks onto either half of the window. Tracks in `~/Music` are indexed automatically in the background.
+
+<details>
+<summary>Manual download & SHA-256 verification (or wget fallback)</summary>
+
+If you prefer to download and inspect the archive yourself from [GitHub Releases](https://github.com/michaelmonetized/omatainer/releases/latest) (ignore GitHub's `Source code` archives unless compiling):
+
+```bash
+# Replace vX.Y.Z with the latest tag shown on the Releases page (e.g. v0.1.2)
+TAG="vX.Y.Z"
+TARBALL="omatainer-${TAG}-x86_64-unknown-linux-gnu.tar.gz"
+BASE="https://github.com/michaelmonetized/omatainer/releases/download/${TAG}"
+
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSLO "${BASE}/${TARBALL}" && \
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSLO "${BASE}/SHA256SUMS" && \
+  awk -v f="${TARBALL}" 'substr($0, 67) == f' SHA256SUMS | sha256sum -c - && \
+  tar --no-same-owner --no-same-permissions -xzf "${TARBALL}" && \
+  cd "omatainer-${TAG}-x86_64-unknown-linux-gnu" && \
+  ./install.sh
+```
+
+You can also test-drive `./omatainer` directly from the unpacked folder without installing, or pass `./install.sh --bin-only` for standalone Linux.
+
+*(Note: `SHA256SUMS` verifies file integrity against the GitHub Release manifest over HTTPS; it is not an independent GPG/Sigstore signature.)*
+
+**Minimal Ubuntu/Debian without `curl` (`wget` fallback):**
+
+```bash
+tmp="$(mktemp -d)" && \
+  wget --secure-protocol=TLSv1_2 -qO "$tmp/install.sh" https://github.com/michaelmonetized/omatainer/releases/latest/download/install.sh && \
+  bash "$tmp/install.sh"
+rm -rf "$tmp"
+```
+
+`install.sh` automatically uses `wget` (enforcing HTTPS-only redirects) if `curl` is not installed.
+
+</details>
+
+<details>
+<summary>Installer options (--dry-run, --version, --from-dir, --from-source)</summary>
+
+```bash
+bash "$tmp/install.sh" --dry-run            # Preview planned actions without modifying any files
+bash "$tmp/install.sh" --version v0.1.2     # Pin a specific release tag (or set OMATAINER_VERSION=v0.1.2)
+bash "$tmp/install.sh" --from-dir ./dist    # Install offline from a local directory with SHA256SUMS + tarball
+bash ./install.sh --from-source             # Build from a local git clone using Cargo
+```
+
+</details>
+
+### Runtime Dependencies (Prebuilt Binary)
+
+Most Linux desktop installations already include these shared libraries. On minimal server/container or bare window-manager installs, ensure you have ALSA audio (`libasound.so.2`), keyboard handling (`libxkbcommon.so.0`), OpenGL/EGL (`libEGL.so.1` / `libGL.so.1`), and your Wayland or X11 client libraries (PipeWire's ALSA compatibility works out of the box):
+
+| Distro | Runtime audio package (if `libasound.so.2` is missing) |
+| --- | --- |
+| **Omarchy / Arch Linux** | `sudo pacman -S alsa-lib libxkbcommon` |
+| **Ubuntu 24.04+** | `sudo apt install libasound2t64 libxkbcommon0` |
+| **Debian 12 / Ubuntu 22.04** | `sudo apt install libasound2 libxkbcommon0` |
+| **Fedora** | `sudo dnf install alsa-lib libxkbcommon` |
+
+### Build from Source (ARM64, Older Distros, or Developers)
+
+If you are on **ARM / Raspberry Pi / Apple Silicon Linux (`aarch64`)**, an **older Linux distribution** (glibc < 2.35), NixOS/musl, or contributing code, build from source using Rust (`cargo`), a C compiler (`cc`), `pkg-config`, and ALSA development headers:
+
+| Distro | Build prerequisites |
 | --- | --- |
 | **Omarchy / Arch Linux** | `sudo pacman -S rust base-devel pkgconf alsa-lib` |
 | **Debian / Ubuntu** | `sudo apt install cargo build-essential pkg-config libasound2-dev` |
 | **Fedora** | `sudo dnf install cargo gcc pkgconf-pkg-config alsa-lib-devel` |
 
-### 2. Install or Run from Source
+Clone and install on Omarchy (or any auto-detected standalone Linux desktop):
 
-- **Omarchy desktop (recommended on Omarchy):**
-  ```bash
-  ./scripts/install-omarchy.sh
-  ```
-  Builds a release binary, atomically installs `~/.local/bin/omatainer`, installs the desktop entry/icon, validates and installs the Quickshell bar widget, patches Hyprland rules/keybinds and the theme-reload hook transactionally (with automatic rollback on failure). Use `--dry-run` to preview without changing any files, or `--skip-build` to reuse an existing release binary.
-- **Standalone Linux desktop (GNOME, KDE, Sway, Hyprland without Omarchy, X11/Wayland):**
-  ```bash
-  ./scripts/install-omarchy.sh --bin-only
-  ```
-  Installs `~/.local/bin/omatainer`, a desktop launcher with an explicit `Exec=` path, the SVG icon, and `~/.config/omatainer/` (no `python3`, Omarchy, or Hyprland required).
-- **Run directly without installing:**
-  ```bash
-  cargo run --release
-  ```
+```bash
+git clone https://github.com/michaelmonetized/omatainer.git
+cd omatainer
+./scripts/install-omarchy.sh
+```
 
-### 3. Make Sound in 10 Seconds (No Files Needed)
+Force standalone desktop install from source (no Python, Omarchy, or Hyprland required):
 
-1. Launch `omatainer` (or press **`SUPER+O`** on Omarchy). The default session loads a 4-track house sketch (*House Kit*, *Bassline*, *Stab*, *Pad*) and preloads built-in drum and harmony stems onto Decks A and B.
-2. Press **`SPACE`** (or click **PLAY** in the top bar) to start the session. Press **`1`** or **`2`** to switch scenes.
-3. Click either platter (or press **`Q`** / **`P`**) to play Decks A and B, drag the crossfader (or press **`[`** / **`]`**), play the 16 sampler pads, or drag and drop `.wav`, `.mp3`, `.flac`, `.ogg`, `.aiff`, `.m4a`, or `.aac` tracks onto either half of the window. Tracks in `~/Music` are indexed automatically in the background.
+```bash
+./scripts/install-omarchy.sh --bin-only
+```
+
+Run directly from a source checkout without installing:
+
+```bash
+cargo run --release
+```
 
 ## Workspace Regions
 
@@ -112,7 +206,7 @@ Every track and scene supports a stackable top-to-bottom FX chain (`comp`, `spre
 
 *Per-track FX rack (`Drums fx`): stackable real-time processors with per-device bypass, wet/dry mix, and parameter sliders.*
 
-### Omarchy Bar Widget
+## Omarchy Bar Widget
 
 On Omarchy, the Quickshell bar widget sits quietly as an `omatainer` chip when idle and expands to live transport/BPM state (`PLAY · 124bpm`) while running, with left-click popup controls, right-click play/stop, and middle-click tap tempo:
 
@@ -120,11 +214,11 @@ On Omarchy, the Quickshell bar widget sits quietly as an `omatainer` chip when i
 
 *Omarchy Quickshell bar widget (`plugin/BarWidget.qml`, idle chip): expands to live transport/BPM readout and popup controls when Omatainer is running.*
 
-## Shipped in v0.1.1 vs Roadmap (PR #500+)
+## Current Release (v0.1.x) vs Roadmap (PR #500+)
 
-Omatainer `v0.1.1` on `main` is a clean, self-contained release focused on immediate playability and reliable Linux/Omarchy installation:
+The `v0.1.x` releases on `main` are clean, self-contained builds focused on immediate playability and reliable Linux/Omarchy installation (including prebuilt Linux `x86_64` binaries starting in `v0.1.2`):
 
-- **Shipped in `v0.1.1` (`main`):** Dual DJ decks (platters, 3-band waveforms, pitch lock, match, loops, hot cues, 3-band EQ/cut/solo), 8×8 session clip launcher, 16-pad sampler & synth with shift-click pad compose, 13-device stackable FX rack, background-scanned crate + built-in stems, built-in USB class-compliant MIDI profiles, strict Unix-socket CLI/IPC, transactional Omarchy + standalone Linux installer, and live Omarchy theme/font sync.
+- **Shipped on `main` (`v0.1.x`):** Dual DJ decks (platters, 3-band waveforms, pitch lock, match, loops, hot cues, 3-band EQ/cut/solo), 8×8 session clip launcher, 16-pad sampler & synth with shift-click pad compose, 13-device stackable FX rack, background-scanned crate + built-in stems, built-in USB class-compliant MIDI profiles, strict Unix-socket CLI/IPC, prebuilt Linux `x86_64` release tarballs + SHA-256 verified `install.sh`, transactional Omarchy + standalone Linux installer, and live Omarchy theme/font sync.
 - **In progress on development branches (`PR #500` and downstream `stack/*` / `craft/*` branches — planned for `v0.2.0`):** Arrange timeline view, dedicated Piano Roll editor, native project save/load and undo history, interactive MIDI learn persistence, MIDI clock/LED feedback, JACK/PipeWire graph routing, and original NS7 native kernel/ALSA driver integration. *(Note: the existing `controller-profiles-1.0.0` git tag points to an unmerged development branch, not `main`.)*
 
 ## Supported USB MIDI Controllers
@@ -133,7 +227,7 @@ Hardware is optional — keyboard and mouse work out of the box. Any USB class-c
 
 - **Pioneer / AlphaTheta**: DDJ-FX, DDJ-FLX, DDJ-SB, DDJ-SZ, DDJ-400, DDJ-200
 - **Akai**: APC Mini, APC40, MPK, MPC, LPD, MPD
-- **Numark**: Original NS7 and NS7FX (basic class-compliant MIDI mappings on `v0.1.1`)
+- **Numark**: Original NS7 and NS7FX (basic class-compliant MIDI mappings on `v0.1.x`)
 - **Generic USB class-compliant MIDI**: Live note input plays the selected track; standard CCs map master (`CC 7`), crossfader (`CC 10`), and filter (`CC 1`)
 
 ## CLI & Unix Socket IPC
@@ -156,8 +250,9 @@ omarchy-shell -q omatainer togglePlay
 
 ## Troubleshooting
 
+- **Prebuilt installer reports unsupported architecture, `GLIBC_` mismatch, or missing `libasound.so.2`:** Prebuilt binaries target 64-bit Intel/AMD Linux (`x86_64`, glibc 2.35+ — Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch, Omarchy). On ARM64, older distros, or NixOS/musl, follow [Build from Source](#build-from-source-arm64-older-distros-or-developers) (`git clone https://github.com/michaelmonetized/omatainer.git && cd omatainer && ./scripts/install-omarchy.sh`). If `libasound.so.2` is missing on a minimal desktop, install the distro package listed in [Runtime Dependencies](#runtime-dependencies-prebuilt-binary).
 - **App opens with `SILENT` in the top bar (no sound):** PipeWire or ALSA reported no default output device. Check `wpctl status` or `pactl info` (ensure PipeWire/WirePlumber is running and an output sink is active), then restart `omatainer`. Omatainer intentionally stays usable in silent mode instead of crashing.
-- **`omatainer: command not found` after install:** `~/.local/bin` is not in your shell `$PATH`. Add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile or run `~/.local/bin/omatainer` directly. Desktop launchers installed by `install-omarchy.sh` already embed the full binary path.
+- **`omatainer: command not found` after install:** `~/.local/bin` is not in your shell `$PATH`. You can already open **Omatainer** from your desktop application launcher (the `.desktop` file embeds the full binary path), run `~/.local/bin/omatainer` directly, or add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile (`fish_add_path ~/.local/bin` in fish).
 - **USB MIDI controller is plugged in but unresponsive:** Press `Ctrl+M` (or click `MIDI` in the top bar) to verify the device is listed. On Linux, ensure your user belongs to the `audio` group (or has PipeWire/ALSA sequencer permissions) and plug in the controller before launching `omatainer`.
 - **Launching `omatainer` exits immediately with `info: omatainer is already running`:** Another instance holds `omatainer.lock` in your runtime directory. Switch to the existing window, or isolate a second test instance with `OMATAINER_RUNTIME_DIR="$(mktemp -d)" omatainer`.
 - **Omarchy bar chip shows `engine idle`:** Left-click the chip and click **Open** (or press `SUPER+O`). After upgrading, the installer restarts any stale `omatainer ctl follow` worker automatically.

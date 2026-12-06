@@ -15,7 +15,7 @@
 - **361 open issues** (`83` `bug` [1 P0, 46 P1, 35 P2, 1 P3], `275` `enhancement`, `3` unlabeled: `#508`, `#515`, `#517`).
 - **Adoption blocker:** Anyone visiting `github.com/michaelmonetized/omatainer` today clones `main` (`cae546c`) and hits critical install/first-run bugs (P0 scene abort, non-atomic installer crashing on non-Omarchy/fresh installs, broken built-in crate stems, invisible status bar, typing hijacked by shortcuts, stale README with no screenshots) and sees zero tagged releases.
 - **Recommended two-step release path:**
-  1. **Ship `v0.1.1` now** directly on `main` (`neon/hemiuno-oss-adoption` -> `main`) and tag/publish `v0.1.1`. This immediately gives Linux/Omarchy users a clean, tested, documented first tagged release without blocking on 500k+ lines of unmerged stacked branches.
+  1. **Ship `v0.1.1` now** directly on `main` and tag/publish `v0.1.1`. This immediately gives Linux/Omarchy users a clean, tested, documented first tagged release without blocking on 500k+ lines of unmerged stacked branches.
   2. **Consolidate the `stack/*` + `craft/*` DAG for `v0.2.0`**, rather than merging 174 stacked PRs individually (see Section 2.3).
 
 ---
@@ -45,9 +45,11 @@
 - **Recommendation for PR #500:**
   - **Do NOT close or merge PR #500 yet** — `v0.1.1` intentionally ships standalone install/first-run fixes on `main` without superseding `#500`.
   - Keep `#500` as a draft until the base spine `#358`–`#505` is consolidated/merged (or superseded by a single clean `v0.2.0` integration branch starting from `#505` or `#516`).
-  - **Action needed on PR #529 (`craft/routing-depth`):** Rebase `#529` onto `craft/routing-capture` (`#525`) when resuming the surround-routing track; it is currently the only `CONFLICTING` PR in the repo.
+  - **Action needed on PR #529 (`craft/routing-depth`):** Rebase `#529` onto `craft/routing-capture` (`#525`) when resuming the surround-routing track; it is currently the only `CONFLICTING` PR in the repo. *(Superseded — do **not** rebase `#529`; 10 downstream `craft/*` branches descend from it. See [pr-consolidation-plan.md](pr-consolidation-plan.md#3-handling-529-craftrouting-depth-vs-525-craftrouting-capture-do-not-rebase-529).)*
 
 ### 2.3 Recommended Post-`v0.1.1` PR Consolidation Strategy (For Michael)
+
+> **Updated execution guide:** See [pr-consolidation-plan.md](pr-consolidation-plan.md) for the verified post-`v0.1.1`/`v0.1.2` `release/v0.2.0` consolidation procedure, conflict policy, `#529` ancestry analysis, and safe GitHub PR/branch cleanup order.
 
 1. **Ship `v0.1.1` on `main` and publish the `v0.1.1` release** (fast, low-risk public adoption milestone).
 2. **Audit whether `#505` (`stack/issue-133-linux-backends`) or `#516` (`fix/human-ui`) is the intended `v0.2.0` cutline** (note: `#516` is the latest non-draft tip on the main spine and matches the Oct 11 local desktop build).
@@ -57,7 +59,7 @@
 
 ## 3. Open Issues Triage (361 Open Issues)
 
-### 3.1 Issues Fixed Directly in `v0.1.1` (`neon/hemiuno-oss-adoption`) — 20 Issues
+### 3.1 Issues Fixed Directly in `v0.1.1` — 20 Issues
 
 | Priority | Issues | Summary |
 | --- | --- | --- |

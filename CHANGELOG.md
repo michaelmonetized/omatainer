@@ -4,6 +4,26 @@ All notable changes to Omatainer are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-06
+
+Prebuilt Linux `x86_64` releases and a no-Rust installer for 64-bit Intel/AMD Linux desktops (Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch, and Omarchy).
+
+### Added
+- **Automated Linux `x86_64` release pipeline**: Added `.github/workflows/release.yml` with shared deterministic packaging (`scripts/package-release.sh`), `glibc <= 2.35` compatibility builds inside a digest-pinned Ubuntu 22.04 container, `SHA256SUMS` generation, and bundled `THIRD_PARTY_LICENSES.txt` alongside `LICENSE` (MIT).
+- **Prebuilt no-Rust installer (`install.sh`)**: Added root `install.sh` (also attached to each GitHub Release) supporting `--bin-only`, `--dry-run`, `--version <tag>`, `--from-dir <dir>`, `--from-source`, and offline installation inside unpacked release tarballs, with HTTPS-only redirect verification (`curl` and `wget`), strict SHA-256 verification, tar entry-type/path validation, and clean delegation to `scripts/install-omarchy.sh`.
+- **Tarball & custom-binary installer support**: Added `--binary <path>` and automatic unpacked-tarball detection to `scripts/install-omarchy.sh`, plus pre-commit `omatainer --version` smoke-test verification on the target filesystem with actionable compatibility diagnostics.
+- **Prebuilt-first documentation**: Updated `README.md` to lead with the no-Rust prebuilt Linux `x86_64` install and 10-second first-sound quickstart, keeping source builds and runtime dependencies cleanly separated.
+
+### Fixed
+- **Vanilla Hyprland false Omarchy detection**: Restricted Omarchy auto-detection in `scripts/install-omarchy.sh` to actual Omarchy markers (`omarchy` CLI, `~/.config/omarchy`, or `hyprland.lua`) instead of bare `~/.config/hypr`, and changed standalone Linux installation output from a stderr warning to normal info output.
+- **Installer hardening & post-install UX**: Refused root execution, hardened source-asset copies (`cp -P --`, non-symlink regular file checks, isolated `python3 -I -B`), eliminated per-process `stat` forks in `restart_stale_follower()`, fixed split `stdout`/`stderr` warning output, and added desktop launcher, `PATH`, upgrade, and first-sound instructions to the install summary.
+
+### Upgrading from `v0.1.1`
+- No audio engine, DSP, MIDI, or UI behavior changed between `v0.1.1` and `v0.1.2`. Upgrading is optional, safe in-place, and preserves existing Omarchy/Hyprland configuration; restart any open Omatainer window after upgrading.
+
+### Included from `v0.1.1`
+- Dual DJ decks (spinning platters, 3-band waveforms, pitch lock, match, loops, hot cues, 3-band EQ/cut/solo), 8×8 session clip launcher, 16-pad sampler & synth, 13-device stackable per-track/scene FX rack, background-scanned `~/Music` crate with built-in stems, built-in USB class-compliant MIDI maps, hardened Unix-socket CLI/IPC, transactional Omarchy + standalone Linux install, and live Omarchy theme/font sync + Quickshell bar widget.
+
 ## [0.1.1] - 2026-12-06
 
 First tagged public release on `main`, focused on reliable installation across Omarchy and standalone Linux desktops, first-run stability, CLI/IPC hardening, and accurate quickstart documentation.
@@ -37,7 +57,8 @@ First tagged public release on `main`, focused on reliable installation across O
 
 - Initial public release on `main` (`cae546c`, untagged): dual-deck DJ surface, 8×8 session clip launcher, 16-pad sampler, per-track/scene FX chain, USB class-compliant MIDI profiles, Omarchy theme integration, and Quickshell bar widget.
 
-> Note: The tag `controller-profiles-1.0.0` exists on an unmerged development branch (`stack/producer-dj-completion`), not on `main`. See [README.md](README.md#shipped-in-v011-vs-roadmap-pr-500) for how `v0.1.1` relates to the stacked development branches (`#358`–`#540`).
+> Note: The tag `controller-profiles-1.0.0` exists on an unmerged development branch (`stack/producer-dj-completion`), not on `main`. See [README.md](README.md#current-release-v01x-vs-roadmap-pr-500) for how the `v0.1.x` releases relate to the stacked development branches (`#358`–`#540`).
 
+[0.1.2]: https://github.com/michaelmonetized/omatainer/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/michaelmonetized/omatainer/compare/cae546c...v0.1.1
 [0.1.0]: https://github.com/michaelmonetized/omatainer/commit/cae546c

@@ -1,11 +1,12 @@
 [package]
 name = "omatainer"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
-description = "Linux DAW, clip launcher, and dual-deck live DJ surface in Rust with USB MIDI, PipeWire/ALSA audio, and Omarchy/Hyprland integration"
+description = "Linux DAW, 8x8 clip launcher, 16-pad sampler, and dual-deck Linux DJ software in Rust with USB MIDI, PipeWire/ALSA audio, and Omarchy/Hyprland support"
 license = "MIT"
 authors = ["Omatainer"]
 readme = "README.md"
+homepage = "https://github.com/michaelmonetized/omatainer"
 repository = "https://github.com/michaelmonetized/omatainer"
 keywords = ["daw", "dj", "midi", "linux", "omarchy"]
 categories = ["multimedia::audio"]
