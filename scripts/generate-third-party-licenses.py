@@ -216,7 +216,12 @@ def main() -> int:
             lines.append("")
 
     if has_epaint_fonts:
-        required_font_notices = {"fonts/UFL.txt", "fonts/OFL.txt", "fonts/Hack-Regular.txt"}
+        required_font_notices = {
+            "fonts/UFL.txt",
+            "fonts/OFL.txt",
+            "fonts/Hack-Regular.txt",
+            "fonts/emoji-icon-font-mit-license.txt",
+        }
         missing_fonts = sorted(required_font_notices - epaint_collected)
         if missing_fonts:
             sys.stderr.write(

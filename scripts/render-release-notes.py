@@ -22,6 +22,8 @@ SEMVER_RE = re.compile(
     r"^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$"
 )
 RELATIVE_MD_LINK_RE = re.compile(r"\]\((?!https?://|mailto:|#)([^)]+)\)")
+ANSI_ESCAPE_RE = re.compile(r"\x1b")
+EMPTY_IMG_ALT_RE = re.compile(r"!\[\s*\]\(")
 
 
 def extract_changelog_section(changelog_text: str, version: str) -> tuple[str, str | None]:
@@ -200,6 +202,10 @@ def validate_rendered(title: str, body: str) -> None:
         raise ValueError("rendered release body must not start with a duplicate '# ' H1")
     if "Maintainer Checklist" in body:
         raise ValueError("rendered release body leaked 'Maintainer Checklist'")
+    if ANSI_ESCAPE_RE.search(title) or ANSI_ESCAPE_RE.search(body):
+        raise ValueError("rendered release title or body must not contain raw ANSI escape sequences")
+    if EMPTY_IMG_ALT_RE.search(body):
+        raise ValueError("rendered release body contains Markdown image with empty alt text")
     rel_links = RELATIVE_MD_LINK_RE.findall(body)
     if rel_links:
         raise ValueError(
@@ -275,6 +281,22 @@ Do not publish this.
         pass
     else:
         raise AssertionError("relative link guard did not catch relative Markdown link")
+
+    # Verify raw ANSI escape guard triggers.
+    try:
+        validate_rendered("Omatainer v0.1.2", "Bad \x1b[31mcolor\x1b[0m\n")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("ANSI guard did not catch raw escape sequence")
+
+    # Verify empty image alt-text guard triggers.
+    try:
+        validate_rendered("Omatainer v0.1.2", "![](https://example.com/hero.png)\n")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("alt-text guard did not catch empty Markdown image alt text")
 
     print("PASS: render-release-notes.py self-test")
     return 0

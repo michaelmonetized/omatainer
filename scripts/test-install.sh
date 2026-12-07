@@ -14,6 +14,7 @@ SANDBOX_ROOT="$(mktemp -d)"
 export TMPDIR="$SANDBOX_ROOT/tmp"
 mkdir -p "$TMPDIR"
 PIDS_TO_REAP=()
+DISK_WORK=""
 
 cleanup() {
   local pid
@@ -22,6 +23,9 @@ cleanup() {
     kill -TERM "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
   done
+  if [[ -n "$DISK_WORK" && "$DISK_WORK" != "/" && -d "$DISK_WORK" ]]; then
+    rm -rf -- "$DISK_WORK"
+  fi
   rm -rf -- "$SANDBOX_ROOT"
 }
 trap cleanup EXIT
@@ -1320,9 +1324,489 @@ test_delegated_rollback() {
 }
 
 test_release_helper_scripts() {
-  python3 "$ROOT/scripts/render-release-notes.py" --self-test >/dev/null
-  python3 "$ROOT/scripts/check-release-integrity.py" --root "$ROOT" >/dev/null
-  pass "render-release-notes.py self-test + check-release-integrity.py"
+  local cargo_ver
+  cargo_ver="$(python3 -I -B -c 'import pathlib, tomllib, sys; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["package"]["version"])' "$ROOT/Cargo.toml")"
+  python3 -I -B "$ROOT/scripts/render-release-notes.py" --self-test >/dev/null
+  python3 -I -B "$ROOT/scripts/check-release-integrity.py" --root "$ROOT" --expected-tag "v${cargo_ver}" >/dev/null
+  pass "render-release-notes.py self-test + check-release-integrity.py (--expected-tag v${cargo_ver})"
+}
+
+assert_no_ansi_file() {
+  local f="$1"
+  local label="$2"
+  python3 -I -B - "$f" "$label" <<'PY'
+import pathlib, sys
+data = pathlib.Path(sys.argv[1]).read_bytes()
+if b"\x1b" in data:
+    raise SystemExit(f"FAIL: raw ANSI escape found in {sys.argv[2]}")
+PY
+}
+
+test_release_local_cli_and_guards() {
+  local rel_script="$ROOT/scripts/release-local.sh"
+  bash -n "$rel_script" || fail "release-local.sh failed bash -n syntax check"
+
+  # 1. --help: stdout only, empty stderr, zero ANSI
+  local h_out="$SANDBOX_ROOT/rel_help_out.txt"
+  local h_err="$SANDBOX_ROOT/rel_help_err.txt"
+  bash "$rel_script" --help >"$h_out" 2>"$h_err" || fail "release-local.sh --help exited non-zero"
+  grep -Fq -- "--publish" "$h_out" || fail "release-local.sh --help missing --publish"
+  grep -Fq -- "--verify-published" "$h_out" || fail "release-local.sh --help missing --verify-published"
+  [[ ! -s "$h_err" ]] || fail "release-local.sh --help wrote unexpected stderr: $(cat "$h_err")"
+  assert_no_ansi_file "$h_out" "release-local.sh --help stdout"
+
+  # 2. POSIX dash rejection (if dash installed)
+  if command -v dash >/dev/null 2>&1; then
+    local dash_err=""
+    dash_err="$(dash "$rel_script" 2>&1)" && fail "dash should reject release-local.sh"
+    grep -Fq "requires bash" <<< "$dash_err" || fail "dash missing requires-bash error"
+  fi
+
+  # 3. Negative CLI flags, tags, target, runtime, jobs, network, mutual exclusion, positional args
+  local o_f="$SANDBOX_ROOT/rel_neg_out.txt"
+  local e_f="$SANDBOX_ROOT/rel_neg_err.txt"
+  local -a bad_invocations=(
+    "--unknown-flag"
+    "unexpected-pos"
+    "--tag"
+    "--tag="
+    "--tag 0.1.2"
+    "--tag ../v0.1.2"
+    "--tag v01.2.3"
+    "--tag v0.1.2;id"
+    "--tag v0.1.1"
+    "--target"
+    "--target="
+    "--target aarch64-unknown-linux-gnu"
+    "--target bad"
+    "--runtime"
+    "--runtime="
+    "--runtime bogus"
+    "--jobs"
+    "--jobs="
+    "--jobs 0"
+    "--jobs -1"
+    "--jobs abc"
+    "--cache-dir"
+    "--cache-dir="
+    "--out-dir"
+    "--out-dir="
+    "--container-network"
+    "--container-network="
+    "--container-network --bad"
+    "--skip-checks --publish"
+    "--verify-published --publish"
+    "--verify-published --skip-checks"
+  )
+  local spec
+  for spec in "${bad_invocations[@]}"; do
+    local -a argv=()
+    read -r -a argv <<< "$spec"
+    if bash "$rel_script" "${argv[@]}" >"$o_f" 2>"$e_f"; then
+      fail "release-local.sh should reject args: $spec"
+    fi
+    [[ ! -s "$o_f" ]] || fail "release-local.sh wrote stdout on error ($spec): $(cat "$o_f")"
+    grep -Fq "error:" "$e_f" || fail "release-local.sh error missing 'error:' prefix ($spec): $(cat "$e_f")"
+    assert_no_ansi_file "$e_f" "release-local.sh stderr ($spec)"
+  done
+
+  # 4. Path safety: symlinks, /, $ROOT, /tmp tmpfs cache-dir
+  mkdir -p "$ROOT/target"
+  DISK_WORK="$(mktemp -d "$ROOT/target/.test-release-local.XXXXXX")"
+  mkdir -p "$DISK_WORK/real_dir" "$DISK_WORK/ok_cache" "$DISK_WORK/ok_out"
+  ln -s "$DISK_WORK/real_dir" "$DISK_WORK/sym_out"
+  ln -s "$DISK_WORK/real_dir" "$DISK_WORK/sym_cache"
+
+  local path_case
+  for path_case in \
+    "--out-dir $DISK_WORK/sym_out --cache-dir $DISK_WORK/ok_cache" \
+    "--cache-dir $DISK_WORK/sym_cache --out-dir $DISK_WORK/ok_out" \
+    "--out-dir / --cache-dir $DISK_WORK/ok_cache" \
+    "--out-dir $ROOT --cache-dir $DISK_WORK/ok_cache" \
+    "--cache-dir /tmp/omatainer-bad-cache --out-dir $DISK_WORK/ok_out" \
+    "--cache-dir $DISK_WORK/ok_cache --out-dir $DISK_WORK/ok_cache"; do
+    local -a pargv=()
+    read -r -a pargv <<< "$path_case"
+    if bash "$rel_script" "${pargv[@]}" >"$o_f" 2>"$e_f"; then
+      fail "release-local.sh should reject unsafe paths: $path_case"
+    fi
+    [[ ! -s "$o_f" ]] || fail "release-local.sh wrote stdout on unsafe path ($path_case)"
+    grep -Fq "error:" "$e_f" || fail "release-local.sh missing error on unsafe path ($path_case)"
+  done
+
+  # 5. Runtime auto-detection: podman unavailable -> fallback to docker; neither -> clean error
+  local rt_bin="$DISK_WORK/rt_bin"
+  make_allowlist_bin "$rt_bin" bash sh uname dirname basename pwd id getent grep awk sed tr cut head tail wc mktemp mkdir cp chmod mv rm rmdir stat readlink find tar gzip sha256sum cmp git python3 curl flock file readelf ldd ldconfig df date
+  local fake_sysroot="$DISK_WORK/fake_sysroot"
+  mkdir -p "$fake_sysroot/bin"
+  cat > "$fake_sysroot/bin/rustc" <<EOF
+#!/usr/bin/env bash
+case "\${1:-}" in
+  --print) echo "$fake_sysroot" ;;
+  -vV) echo "rustc 1.98.0"; echo "host: x86_64-unknown-linux-gnu" ;;
+esac
+exit 0
+EOF
+  cat > "$fake_sysroot/bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+if [[ "${1:-}" == "fmt" ]]; then exit 1; fi
+if [[ "${1:-}" == "clippy" ]]; then echo "STUB_CLIPPY_REACHED" >&2; exit 77; fi
+exit 0
+EOF
+  chmod 0755 "$fake_sysroot/bin/rustc" "$fake_sysroot/bin/cargo"
+  ln -sf "$fake_sysroot/bin/rustc" "$rt_bin/rustc"
+  ln -sf "$fake_sysroot/bin/cargo" "$rt_bin/cargo"
+
+  # Both podman and docker missing -> clean error
+  if PATH="$rt_bin" bash "$rel_script" --cache-dir "$DISK_WORK/rt_cache1" --out-dir "$DISK_WORK/rt_out1" >"$o_f" 2>"$e_f"; then
+    fail "missing both podman and docker should fail"
+  fi
+  grep -Fq "neither 'podman' nor 'docker' is usable" "$e_f" || fail "missing runtime diagnostic: $(cat "$e_f")"
+
+  # Stub podman fails -> auto falls back to stub docker, then verify --strict-fmt vs default advisory warn
+  printf '#!/usr/bin/env bash\nexit 1\n' > "$rt_bin/podman"
+  cat > "$rt_bin/docker" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  --version) echo "Docker version 29.0.0" ;;
+  info) echo '[]' ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$rt_bin/podman" "$rt_bin/docker"
+
+  if PATH="$rt_bin" bash "$rel_script" --strict-fmt --cache-dir "$DISK_WORK/rt_cache2" --out-dir "$DISK_WORK/rt_out2" >"$o_f" 2>"$e_f"; then
+    fail "--strict-fmt should fail when cargo fmt --check returns 1"
+  fi
+  grep -Fq "container runtime: docker" "$o_f" || fail "--runtime auto did not fall back from failing podman to docker: $(cat "$o_f")"
+  grep -Fq "cargo fmt --check failed" "$e_f" || fail "--strict-fmt missing error message: $(cat "$e_f")"
+
+  if PATH="$rt_bin" bash "$rel_script" --cache-dir "$DISK_WORK/rt_cache3" --out-dir "$DISK_WORK/rt_out3" >"$o_f" 2>"$e_f"; then
+    fail "stub clippy exit 77 should stop run"
+  fi
+  grep -Fq "warning: cargo fmt --check reported formatting diffs" "$e_f" || fail "default mode missing advisory fmt warning: $(cat "$e_f")"
+  grep -Fq "STUB_CLIPPY_REACHED" "$e_f" || fail "default mode did not continue past advisory fmt warning to clippy"
+
+  pass "release-local.sh CLI, path guards, runtime auto-fallback, and --strict-fmt vs advisory fmt"
+}
+
+test_release_local_publish_sandbox() {
+  local work="$DISK_WORK/pub_sb"
+  local bare_origin="$work/origin.git"
+  local repo="$work/repo"
+  local gh_log="$work/gh.log"
+  local stub_bin="$work/stub_bin"
+  mkdir -p "$work" "$stub_bin"
+
+  git init --bare -b main "$bare_origin" >/dev/null 2>&1
+  git init -b main "$repo" >/dev/null 2>&1
+  git -C "$repo" config user.name "Michael C. Hurley"
+  git -C "$repo" config user.email "michaelmonetized@gmail.com"
+  git -C "$repo" config "url.${bare_origin}.insteadOf" "https://github.com/michaelmonetized/omatainer.git"
+  git -C "$repo" remote add origin "https://github.com/michaelmonetized/omatainer.git"
+
+  # Seed minimal valid repo structure
+  mkdir -p "$repo/.github/workflows" "$repo/scripts" "$repo/docs/screenshots" "$repo/drafts" "$repo/plugin" "$repo/contrib"
+  cp "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/CHANGELOG.md" "$ROOT/README.md" "$ROOT/LICENSE" "$ROOT/.gitignore" "$ROOT/install.sh" "$repo/"
+  cp "$ROOT/.github/workflows/release.yml" "$repo/.github/workflows/release.yml"
+  cp "$ROOT/docs/RELEASING.md" "$repo/docs/RELEASING.md"
+  cp "$ROOT/docs/screenshots/"* "$repo/docs/screenshots/"
+  cp "$ROOT/drafts/README.md" "$repo/drafts/README.md"
+  cp "$ROOT/plugin/"* "$repo/plugin/"
+  cp "$ROOT/contrib/"* "$repo/contrib/"
+  cp "$ROOT/scripts/release-local.sh" "$ROOT/scripts/check-release-integrity.py" "$ROOT/scripts/render-release-notes.py" "$ROOT/scripts/package-release.sh" "$ROOT/scripts/install-omarchy.sh" "$ROOT/scripts/patch-omarchy-configs.py" "$repo/scripts/"
+  chmod 0755 "$repo/install.sh" "$repo/scripts/release-local.sh" "$repo/scripts/package-release.sh" "$repo/scripts/install-omarchy.sh" "$repo/scripts/patch-omarchy-configs.py"
+
+  git -C "$repo" add -A
+  GIT_AUTHOR_NAME="Michael C. Hurley" GIT_AUTHOR_EMAIL="michaelmonetized@gmail.com" \
+    GIT_COMMITTER_NAME="Michael C. Hurley" GIT_COMMITTER_EMAIL="michaelmonetized@gmail.com" \
+    git -C "$repo" commit -m "seed test repo" >/dev/null 2>&1
+  git -C "$repo" push -u origin main >/dev/null 2>&1
+
+  # Stub gh + gitleaks + offline git remote get-url shim (zero network)
+  local real_git
+  real_git="$(command -v git)"
+  cat > "$stub_bin/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\$*" == *"remote get-url origin"* ]]; then
+  echo "https://github.com/michaelmonetized/omatainer.git"
+  exit 0
+fi
+exec "$real_git" "\$@"
+EOF
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$stub_bin/gitleaks"
+  cat > "$stub_bin/gh" <<EOF
+#!/usr/bin/env bash
+echo "\$*" >> "$gh_log"
+if [[ "\${1:-}" == "auth" && "\${2:-}" == "status" ]]; then
+  exit 0
+fi
+if [[ "\${1:-}" == "release" && "\${2:-}" == "view" ]]; then
+  exit 1
+fi
+if [[ "\${1:-}" == "api" ]]; then
+  if [[ "\$*" == *"/actions/workflows/release.yml/runs"* ]]; then
+    echo '{"workflow_runs":[]}'
+    exit 0
+  fi
+  if [[ "\$*" == *"/actions/workflows/release.yml"* ]]; then
+    echo "\${STUB_WF_STATE:-disabled_manually}"
+    exit 0
+  fi
+  if [[ "\$*" == *"-X DELETE"* ]]; then
+    exit 0
+  fi
+  if [[ "\$*" == *"/releases/99"* ]]; then
+    echo "\${STUB_REL99_DRAFT:-true}"
+    exit 0
+  fi
+  if [[ "\$*" == *"/releases"* ]]; then
+    echo "\${STUB_RELEASES_JSON:-[[]]}"
+    exit 0
+  fi
+fi
+exit 0
+EOF
+  chmod 0755 "$stub_bin/git" "$stub_bin/gitleaks" "$stub_bin/gh"
+
+  local err_f="$work/err.txt"
+  local cache_d="$work/cache"
+  local out_d="$work/out"
+
+  # a) Dirty tree refused
+  printf 'dirty\n' > "$repo/untracked.txt"
+  : > "$gh_log"
+  if PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should refuse dirty tree"
+  fi
+  grep -Fq "working tree is dirty" "$err_f" || fail "dirty tree error mismatch: $(cat "$err_f")"
+  [[ ! -s "$gh_log" ]] || fail "dirty tree invoked gh unexpectedly"
+  rm -f "$repo/untracked.txt"
+
+  # b) Non-main branch & detached HEAD refused
+  git -C "$repo" checkout -b feature-test >/dev/null 2>&1
+  if PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should refuse non-main branch"
+  fi
+  grep -Fq "must run from branch 'main'" "$err_f" || fail "non-main error mismatch: $(cat "$err_f")"
+  git -C "$repo" checkout --detach HEAD >/dev/null 2>&1
+  if PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should refuse detached HEAD"
+  fi
+  git -C "$repo" checkout main >/dev/null 2>&1
+
+  # c) Active workflow refused
+  : > "$gh_log"
+  if STUB_WF_STATE="active" PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should refuse active release.yml workflow"
+  fi
+  grep -Fq "release.yml is still active" "$err_f" || fail "active workflow error mismatch: $(cat "$err_f")"
+
+  # d) Existing published release refused
+  if STUB_RELEASES_JSON='[[{"id":42,"tag_name":"v0.1.2","draft":false}]]' \
+    PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should refuse existing published release"
+  fi
+  grep -Fq "already exists" "$err_f" || fail "existing published release error mismatch: $(cat "$err_f")"
+
+  # e) Existing draft release refused
+  if STUB_RELEASES_JSON='[[{"id":43,"tag_name":"v0.1.2","draft":true}]]' \
+    PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should refuse existing draft release"
+  fi
+  grep -Fq "already exists" "$err_f" || fail "existing draft release error mismatch: $(cat "$err_f")"
+
+  # f) Existing lightweight tag refused
+  git -C "$repo" tag v0.1.2 HEAD
+  if PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should refuse lightweight tag"
+  fi
+  grep -Fq "not an annotated tag" "$err_f" || fail "lightweight tag error mismatch: $(cat "$err_f")"
+  git -C "$repo" tag -d v0.1.2 >/dev/null 2>&1
+
+  # g) Wrong author commit refused
+  printf '\n' >> "$repo/README.md"
+  git -C "$repo" add README.md
+  GIT_AUTHOR_NAME="Wrong Author" GIT_AUTHOR_EMAIL="wrong@example.com" \
+    GIT_COMMITTER_NAME="Wrong Author" GIT_COMMITTER_EMAIL="wrong@example.com" \
+    git -C "$repo" commit -m "wrong author" >/dev/null 2>&1
+  if PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should refuse wrong commit author"
+  fi
+  grep -Fq "author/committer" "$err_f" || fail "wrong author error mismatch: $(cat "$err_f")"
+  git -C "$repo" reset --hard origin/main >/dev/null 2>&1
+
+  # h) Default non-publish mode makes ZERO gh calls and creates zero tags
+  : > "$gh_log"
+  local no_rt_bin="$work/no_rt_bin"
+  make_allowlist_bin "$no_rt_bin" bash sh uname dirname basename pwd id getent grep awk sed tr cut head tail wc mktemp mkdir cp chmod mv rm rmdir stat readlink find tar gzip sha256sum cmp git python3 curl flock file readelf ldd ldconfig df date rustc cargo
+  ln -sf "$stub_bin/gh" "$no_rt_bin/gh"
+  PATH="$no_rt_bin" bash "$repo/scripts/release-local.sh" --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>&1 || true
+  [[ ! -s "$gh_log" ]] || fail "default build-only mode unexpectedly called gh: $(cat "$gh_log")"
+  [[ -z "$(git -C "$repo" tag -l)" ]] || fail "default build-only mode created a git tag"
+
+  # i) Test real cleanup() draft-deletion trap directly against stub gh:
+  #    1) Unpublished draft (CREATED_DRAFT_ID=99, draft=true) -> deletes ID 99 only, preserves tag
+  #    2) Post-publish failure (PUBLISHED=1) -> zero DELETE calls
+  #    3) Orphan draft sweep (DRAFT_CREATE_STARTED=1, CREATED_DRAFT_ID="") -> deletes only matching draft ID
+  local cleanup_fn="$work/cleanup_harness.sh"
+  python3 -I -B - "$ROOT/scripts/release-local.sh" "$cleanup_fn" <<'PY'
+import pathlib, re, sys
+src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
+m_run = re.search(r"^run_unlocked\(\) \{.*?^\}", src, re.M | re.S)
+m_log = re.search(r"^log_line\(\) \{.*?^\}", src, re.M | re.S)
+m_cln = re.search(r"^cleanup\(\) \{.*?^\}", src, re.M | re.S)
+assert m_run and m_log and m_cln, "failed to extract cleanup() from release-local.sh"
+pathlib.Path(sys.argv[2]).write_text(
+    "#!/usr/bin/env bash\nset -euo pipefail\n"
+    + m_log.group(0) + "\n"
+    + m_run.group(0) + "\n"
+    + m_cln.group(0) + "\n",
+    encoding="utf-8",
+)
+PY
+
+  : > "$gh_log"
+  local cln_err="$work/cln_err.txt"
+  PATH="$stub_bin:$PATH" bash -c '
+    source "$1"
+    REPO_SLUG="michaelmonetized/omatainer"
+    TAG="v0.1.2"
+    LOG_FILE=""
+    CONTAINER_NAME=""
+    RUNTIME=""
+    LOCK_HELD=0
+    RUN_TMP=""
+    STAGING_TEMPS=()
+    CLEANUP_DONE=0
+    DRAFT_CREATE_STARTED=1
+    CREATED_DRAFT_ID="99"
+    PUBLISHED=0
+    cleanup
+  ' _ "$cleanup_fn" 2>"$cln_err"
+  grep -Fq -- "-X DELETE repos/michaelmonetized/omatainer/releases/99" "$gh_log" || fail "cleanup trap did not delete unpublished draft 99"
+  grep -Fq "git tag v0.1.2 intentionally preserved" "$cln_err" || fail "cleanup trap missing tag-preserved stderr notice"
+
+  : > "$gh_log"
+  PATH="$stub_bin:$PATH" bash -c '
+    source "$1"
+    REPO_SLUG="michaelmonetized/omatainer"
+    TAG="v0.1.2"
+    LOG_FILE=""
+    CONTAINER_NAME=""
+    RUNTIME=""
+    LOCK_HELD=0
+    RUN_TMP=""
+    STAGING_TEMPS=()
+    CLEANUP_DONE=0
+    DRAFT_CREATE_STARTED=1
+    CREATED_DRAFT_ID="99"
+    PUBLISHED=1
+    cleanup
+  ' _ "$cleanup_fn" 2>"$cln_err"
+  [[ ! -s "$gh_log" ]] || fail "cleanup trap touched GitHub when PUBLISHED=1: $(cat "$gh_log")"
+
+  : > "$gh_log"
+  STUB_RELEASES_JSON='[[{"id":101,"tag_name":"v0.1.2","draft":true},{"id":102,"tag_name":"v0.1.1","draft":false}]]' \
+    PATH="$stub_bin:$PATH" bash -c '
+      source "$1"
+      REPO_SLUG="michaelmonetized/omatainer"
+      TAG="v0.1.2"
+      LOG_FILE=""
+      CONTAINER_NAME=""
+      RUNTIME=""
+      LOCK_HELD=0
+      RUN_TMP=""
+      STAGING_TEMPS=()
+      CLEANUP_DONE=0
+      DRAFT_CREATE_STARTED=1
+      CREATED_DRAFT_ID=""
+      PUBLISHED=0
+      cleanup
+    ' _ "$cleanup_fn" 2>"$cln_err"
+  grep -Fq -- "-X DELETE repos/michaelmonetized/omatainer/releases/101" "$gh_log" || fail "orphan sweep did not delete draft 101"
+  ! grep -Fq -- "releases/102" "$gh_log" || fail "orphan sweep touched published release 102"
+
+  pass "release-local.sh offline --publish guards, default isolation, and draft-only cleanup trap"
+}
+
+test_check_release_integrity_negative_fixtures() {
+  local work="$SANDBOX_ROOT/integrity_neg"
+  local mut="$work/repo"
+  mkdir -p "$mut/.github/workflows" "$mut/scripts" "$mut/docs/screenshots" "$mut/drafts" "$mut/plugin"
+  cp "$ROOT/Cargo.toml" "$ROOT/Cargo.lock" "$ROOT/CHANGELOG.md" "$ROOT/README.md" "$ROOT/CONTRACT.md" "$ROOT/LICENSE" "$ROOT/install.sh" "$mut/"
+  cp "$ROOT/.github/workflows/release.yml" "$mut/.github/workflows/release.yml"
+  cp "$ROOT/docs/RELEASING.md" "$mut/docs/RELEASING.md"
+  cp "$ROOT/docs/screenshots/"* "$mut/docs/screenshots/"
+  cp "$ROOT/drafts/README.md" "$ROOT/drafts/pr-consolidation-plan.md" "$ROOT/drafts/triage-issues-and-prs.md" "$ROOT/drafts/release-notes-v0.1.1.md" "$mut/drafts/"
+  cp "$ROOT/plugin/"* "$mut/plugin/"
+  cp "$ROOT/scripts/release-local.sh" "$ROOT/scripts/render-release-notes.py" "$mut/scripts/"
+
+  local cargo_ver
+  cargo_ver="$(python3 -I -B -c 'import pathlib, tomllib, sys; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["package"]["version"])' "$mut/Cargo.toml")"
+
+  # Control: unmodified copy must pass
+  python3 -I -B "$ROOT/scripts/check-release-integrity.py" --root "$mut" --expected-tag "v${cargo_ver}" >/dev/null \
+    || fail "negative fixture control copy failed check-release-integrity.py"
+
+  # 1. Forbidden flag in release-local.sh (synthesized dynamically)
+  cp "$mut/scripts/release-local.sh" "$work/orig_rel.sh"
+  printf '# test %s%s\n' '--clob' 'ber' >> "$mut/scripts/release-local.sh"
+  if python3 -I -B "$ROOT/scripts/check-release-integrity.py" --root "$mut" --expected-tag "v${cargo_ver}" >/dev/null 2>&1; then
+    fail "check-release-integrity.py failed to catch forbidden flag in release-local.sh"
+  fi
+  cp "$work/orig_rel.sh" "$mut/scripts/release-local.sh"
+
+  # 2. Divergent CONTAINER_IMAGE digest in release-local.sh
+  sed -i 's/@sha256:[0-9a-f]\{64\}/@sha256:0000000000000000000000000000000000000000000000000000000000000000/' "$mut/scripts/release-local.sh"
+  if python3 -I -B "$ROOT/scripts/check-release-integrity.py" --root "$mut" --expected-tag "v${cargo_ver}" >/dev/null 2>&1; then
+    fail "check-release-integrity.py failed to catch divergent container digest"
+  fi
+  cp "$work/orig_rel.sh" "$mut/scripts/release-local.sh"
+
+  # 3. Broken relative link in docs/RELEASING.md
+  cp "$mut/docs/RELEASING.md" "$work/orig_releasing.md"
+  printf '\nSee [missing](does-not-exist.md)\n' >> "$mut/docs/RELEASING.md"
+  if python3 -I -B "$ROOT/scripts/check-release-integrity.py" --root "$mut" --expected-tag "v${cargo_ver}" >/dev/null 2>&1; then
+    fail "check-release-integrity.py failed to catch broken link in docs/RELEASING.md"
+  fi
+  cp "$work/orig_releasing.md" "$mut/docs/RELEASING.md"
+
+  # 4. Skipped heading level in docs/RELEASING.md
+  printf '\n#### Skipped Heading Level\n' >> "$mut/docs/RELEASING.md"
+  if python3 -I -B "$ROOT/scripts/check-release-integrity.py" --root "$mut" --expected-tag "v${cargo_ver}" >/dev/null 2>&1; then
+    fail "check-release-integrity.py failed to catch skipped heading in docs/RELEASING.md"
+  fi
+  cp "$work/orig_releasing.md" "$mut/docs/RELEASING.md"
+
+  # 5. Empty Markdown image alt text in docs/RELEASING.md
+  printf '\n![](https://example.com/test.png)\n' >> "$mut/docs/RELEASING.md"
+  if python3 -I -B "$ROOT/scripts/check-release-integrity.py" --root "$mut" --expected-tag "v${cargo_ver}" >/dev/null 2>&1; then
+    fail "check-release-integrity.py failed to catch empty alt text in docs/RELEASING.md"
+  fi
+  cp "$work/orig_releasing.md" "$mut/docs/RELEASING.md"
+
+  # 6. Disallowed policy term in docs/RELEASING.md (synthesized dynamically)
+  printf '\nNote on %s%s status.\n' 'bill' 'ing' >> "$mut/docs/RELEASING.md"
+  if python3 -I -B "$ROOT/scripts/check-release-integrity.py" --root "$mut" --expected-tag "v${cargo_ver}" >/dev/null 2>&1; then
+    fail "check-release-integrity.py failed to catch disallowed policy term in docs/RELEASING.md"
+  fi
+  cp "$work/orig_releasing.md" "$mut/docs/RELEASING.md"
+
+  # 7. --check-text mode (clean passes, ANSI escape & policy term fail)
+  printf 'Clean release text\n' > "$work/clean.txt"
+  python3 -I -B "$ROOT/scripts/check-release-integrity.py" --check-text "$work/clean.txt" >/dev/null \
+    || fail "--check-text rejected clean text"
+  printf 'Bad \033[31mANSI\033[0m text\n' > "$work/ansi.txt"
+  if python3 -I -B "$ROOT/scripts/check-release-integrity.py" --check-text "$work/ansi.txt" >/dev/null 2>&1; then
+    fail "--check-text failed to reject raw ANSI escape"
+  fi
+  printf 'Forbidden %s%s token\n' 'ne' 'on/test' > "$work/policy.txt"
+  if python3 -I -B "$ROOT/scripts/check-release-integrity.py" --check-text "$work/policy.txt" >/dev/null 2>&1; then
+    fail "--check-text failed to reject disallowed token"
+  fi
+
+  pass "check-release-integrity.py negative fixtures (release-local.sh, digest parity, RELEASING.md, --check-text)"
 }
 
 test_vanilla_hyprland_standalone
@@ -1335,5 +1819,8 @@ test_downloader_stubs_and_signals
 test_os_arch_detection
 test_delegated_rollback
 test_release_helper_scripts
+test_release_local_cli_and_guards
+test_release_local_publish_sandbox
+test_check_release_integrity_negative_fixtures
 
 echo "ALL INSTALLER TESTS PASSED"

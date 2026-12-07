@@ -35,10 +35,11 @@ REQUIRED_README_TOKENS = (
 )
 
 DISALLOWED_PUBLIC_PATTERNS = (
-    (re.compile(r"\bAUR\b"), "AUR reference"),
-    (re.compile(r"\bPKGBUILD\b"), "PKGBUILD reference"),
-    (re.compile(r"\b(?:yay|paru)\b"), "AUR helper reference"),
-    (re.compile(r"\b(?:Stripe|MRR|ARR|revenue|pricing)\b", re.IGNORECASE), "billing/revenue term"),
+    (re.compile(r"\bAUR\b", re.IGNORECASE), "AUR reference"),
+    (re.compile(r"\bPKGBUILD\b", re.IGNORECASE), "PKGBUILD reference"),
+    (re.compile(r"\b(?:yay|paru)\b", re.IGNORECASE), "AUR helper reference"),
+    (re.compile(r"\b(?:Stripe|MRR|ARR|revenue|pricing|billing)\b", re.IGNORECASE), "billing/revenue term"),
+    (re.compile(r"\b\d+(?:[.,]\d+)?\s*(?:USD|EUR|GBP)\b", re.IGNORECASE), "currency figure"),
 )
 
 DISALLOWED_MARKDOWN_MONEY_PATTERNS = (
@@ -47,8 +48,13 @@ DISALLOWED_MARKDOWN_MONEY_PATTERNS = (
 
 DISALLOWED_CAMPAIGN_PATTERNS = (
     (re.compile(r"\bhemiuno\b", re.IGNORECASE), "internal venture name"),
-    (re.compile(r"\bneon/"), "internal branch name"),
+    (re.compile(r"\bneon/", re.IGNORECASE), "internal branch name"),
+    (re.compile(r"\bhpeliteclient\b", re.IGNORECASE), "internal hostname"),
+    (re.compile(r"/home/michael\b"), "hardcoded user home path"),
 )
+
+ANSI_ESCAPE_RE = re.compile(r"\x1b")
+EMPTY_IMG_ALT_RE = re.compile(r"!\[\s*\]\(")
 
 
 def github_slug(heading: str) -> str:
@@ -181,8 +187,26 @@ def check_plugin_manifest(root: Path, errors: list[str]) -> None:
                 )
 
 
+def strip_fenced_blocks(md_text: str) -> str:
+    prose_lines: list[str] = []
+    in_fence = False
+    for line in md_text.splitlines():
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            prose_lines.append(line)
+    return "\n".join(prose_lines)
+
+
 def check_markdown_docs(root: Path, errors: list[str]) -> None:
     docs = [root / "README.md", root / "CHANGELOG.md"]
+    releasing_doc = root / "docs/RELEASING.md"
+    if releasing_doc.is_symlink() or not releasing_doc.is_file():
+        errors.append("docs/RELEASING.md does not exist (or is a symlink)")
+    else:
+        docs.append(releasing_doc)
+
     for extra in (
         root / "drafts/pr-consolidation-plan.md",
         root / "drafts/README.md",
@@ -197,10 +221,14 @@ def check_markdown_docs(root: Path, errors: list[str]) -> None:
         headings, slugs = parse_headings(text)
         slug_cache[doc.resolve()] = slugs
 
-        if doc.name in ("README.md", "pr-consolidation-plan.md"):
+        if doc.name in ("README.md", "pr-consolidation-plan.md", "RELEASING.md"):
             h1_count = sum(1 for lvl, _ in headings if lvl == 1)
             if h1_count != 1:
                 errors.append(f"{doc.relative_to(root)} must have exactly 1 H1 (found {h1_count})")
+            if headings and headings[0][0] != 1:
+                errors.append(
+                    f"{doc.relative_to(root)} must start with an H1 heading (found H{headings[0][0]} at '{headings[0][1]}')"
+                )
             prev_lvl = 0
             for lvl, title in headings:
                 if prev_lvl and lvl > prev_lvl + 1:
@@ -208,6 +236,10 @@ def check_markdown_docs(root: Path, errors: list[str]) -> None:
                         f"{doc.relative_to(root)} skips heading level H{prev_lvl} -> H{lvl} at '{title}'"
                     )
                 prev_lvl = lvl
+
+        prose = strip_fenced_blocks(text)
+        if EMPTY_IMG_ALT_RE.search(prose):
+            errors.append(f"{doc.relative_to(root)}: contains Markdown image with empty alt text")
 
     for doc in docs:
         text = doc.read_text(encoding="utf-8")
@@ -340,57 +372,171 @@ def check_workflow(root: Path, errors: list[str]) -> None:
                 errors.append(f"release.yml missing required structural marker: {marker.strip()!r}")
 
 
+def check_local_release_script(root: Path, errors: list[str]) -> None:
+    script_path = root / "scripts/release-local.sh"
+    if script_path.is_symlink() or not script_path.is_file():
+        errors.append("scripts/release-local.sh does not exist (or is a symlink)")
+        return
+    raw = script_path.read_text(encoding="utf-8")
+
+    forbidden_literals = (
+        ("--clobber", "must not use --clobber"),
+        ("--cleanup-tag", "must not use --cleanup-tag"),
+    )
+    for token, reason in forbidden_literals:
+        if token in raw:
+            errors.append(f"scripts/release-local.sh {reason}")
+
+    forbidden_regexes = (
+        (re.compile(r"\bgh\s+release\s+delete\b"), "must not invoke gh release delete"),
+        (re.compile(r"\bgit\b[^\n]*\bpush\b[^\n]*(?:--force\b|--force-with-lease\b|\s-f\b)"), "must not force-push"),
+        (re.compile(r"\bgit\b[^\n]*\btag\b[^\n]*(?:--force\b|\s-f\b)"), "must not force-overwrite tags"),
+        (re.compile(r"\bgh\s+workflow\s+run\b"), "must not trigger GitHub Actions workflows"),
+        (re.compile(r"\bgh\s+pr\s+create\b"), "must not create PRs"),
+        (re.compile(r"\bgh\s+issue\s+create\b"), "must not create issues"),
+    )
+    for pattern, reason in forbidden_regexes:
+        if pattern.search(raw):
+            errors.append(f"scripts/release-local.sh {reason}")
+
+    required_markers = (
+        "--locked",
+        "--cap-drop=ALL",
+        "no-new-privileges:true",
+        "--network=none",
+        ":ro",
+        "--proto '=https' --proto-redir '=https' --tlsv1.2",
+    )
+    for marker in required_markers:
+        if marker not in raw:
+            errors.append(f"scripts/release-local.sh missing required hardening marker: {marker!r}")
+
+    img_match = re.search(r'(?m)^(?:readonly\s+)?CONTAINER_IMAGE="([^"]+)"\s*$', raw)
+    if not img_match:
+        errors.append('scripts/release-local.sh missing top-level CONTAINER_IMAGE="..." definition')
+        return
+    local_img = img_match.group(1)
+    if not re.fullmatch(r"[^@]+@sha256:[0-9a-f]{64}", local_img):
+        errors.append(f"scripts/release-local.sh CONTAINER_IMAGE is not digest-pinned: {local_img}")
+        return
+
+    wf_path = root / ".github/workflows/release.yml"
+    if wf_path.is_file():
+        wf_raw = wf_path.read_text(encoding="utf-8")
+        matrix_match = re.search(r"MATRIX_JSON='([^']+)'", wf_raw)
+        if matrix_match:
+            try:
+                matrix_entries = json.loads(matrix_match.group(1))
+            except json.JSONDecodeError:
+                matrix_entries = []
+            wf_imgs = {
+                str(entry["container_image"])
+                for entry in matrix_entries
+                if isinstance(entry, dict) and entry.get("container_image")
+            }
+            if wf_imgs and local_img not in wf_imgs:
+                errors.append(
+                    f"scripts/release-local.sh CONTAINER_IMAGE ({local_img}) does not match release.yml ({sorted(wf_imgs)})"
+                )
+
+
+def scan_text_hygiene(label: str, text: str, *, is_markdown: bool, check_ansi: bool, errors: list[str]) -> None:
+    for pattern, desc in DISALLOWED_PUBLIC_PATTERNS:
+        if pattern.search(text):
+            errors.append(f"{label}: contains disallowed {desc}")
+    for pattern, desc in DISALLOWED_CAMPAIGN_PATTERNS:
+        if pattern.search(text):
+            errors.append(f"{label}: contains disallowed {desc}")
+    if check_ansi and ANSI_ESCAPE_RE.search(text):
+        errors.append(f"{label}: contains raw ANSI escape sequences")
+    if is_markdown:
+        prose = strip_fenced_blocks(text)
+        for pattern, desc in DISALLOWED_MARKDOWN_MONEY_PATTERNS:
+            if pattern.search(prose):
+                errors.append(f"{label}: contains disallowed {desc}")
+
+
 def check_policy_hygiene(root: Path, errors: list[str]) -> None:
-    checked_files = [
+    checked_set: list[Path] = [
         root / "README.md",
         root / "CHANGELOG.md",
+        root / "CONTRACT.md",
+        root / "Cargo.toml",
+        root / "plugin/manifest.json",
         root / "install.sh",
-        root / "scripts/render-release-notes.py",
-        root / "drafts/README.md",
-        root / "drafts/pr-consolidation-plan.md",
-        root / "drafts/triage-issues-and-prs.md",
     ]
+    for subdir, pattern in (("docs", "*.md"), ("drafts", "*.md")):
+        d = root / subdir
+        if d.is_dir():
+            checked_set.extend(sorted(p for p in d.glob(pattern) if p.is_file() and not p.is_symlink()))
+    scripts_dir = root / "scripts"
+    if scripts_dir.is_dir():
+        for p in sorted(scripts_dir.iterdir()):
+            if p.name == "check-release-integrity.py":
+                continue
+            if p.is_file() and not p.is_symlink():
+                checked_set.append(p)
 
-    for path in checked_files:
-        if not path.is_file():
+    seen: set[Path] = set()
+    for path in checked_set:
+        if not path.is_file() or path.is_symlink():
             continue
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
         text = path.read_text(encoding="utf-8")
-        rel = path.relative_to(root)
-        for pattern, label in DISALLOWED_PUBLIC_PATTERNS:
-            if pattern.search(text):
-                errors.append(f"{rel}: contains disallowed {label}")
-        for pattern, label in DISALLOWED_CAMPAIGN_PATTERNS:
-            if pattern.search(text):
-                errors.append(f"{rel}: contains disallowed {label}")
-        if path.suffix == ".md":
-            # Strip fenced code blocks so shell/awk positional vars like $0/$1 do not false-positive.
-            prose_lines: list[str] = []
-            in_fence = False
-            for line in text.splitlines():
-                if line.strip().startswith("```"):
-                    in_fence = not in_fence
-                    continue
-                if not in_fence:
-                    prose_lines.append(line)
-            prose = "\n".join(prose_lines)
-            for pattern, label in DISALLOWED_MARKDOWN_MONEY_PATTERNS:
-                if pattern.search(prose):
-                    errors.append(f"{rel}: contains disallowed {label}")
+        rel = str(path.relative_to(root))
+        scan_text_hygiene(
+            rel,
+            text,
+            is_markdown=(path.suffix == ".md"),
+            check_ansi=False,
+            errors=errors,
+        )
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".", help="Repository root directory")
     parser.add_argument("--expected-tag", default=None, help="Optional release tag (e.g. v0.1.2)")
+    parser.add_argument(
+        "--check-text",
+        action="append",
+        default=[],
+        help="Scan a standalone text/Markdown file for policy hygiene and ANSI escapes",
+    )
     args = parser.parse_args()
 
-    root = Path(args.root).resolve()
     errors: list[str] = []
+    if args.check_text:
+        for raw_path in args.check_text:
+            p = Path(raw_path)
+            if p.is_symlink() or not p.is_file():
+                errors.append(f"{raw_path}: missing or symlinked text file")
+                continue
+            text = p.read_text(encoding="utf-8")
+            scan_text_hygiene(
+                raw_path,
+                text,
+                is_markdown=True,
+                check_ansi=True,
+                errors=errors,
+            )
+        if errors:
+            for err in errors:
+                sys.stderr.write(f"FAIL: {err}\n")
+            return 1
+        print(f"PASS: text hygiene checks passed ({len(args.check_text)} file(s))")
+        return 0
+
+    root = Path(args.root).resolve()
 
     version = check_versions(root, args.expected_tag, errors)
     check_plugin_manifest(root, errors)
     check_markdown_docs(root, errors)
     check_workflow(root, errors)
+    check_local_release_script(root, errors)
     check_policy_hygiene(root, errors)
 
     if errors:
