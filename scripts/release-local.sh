@@ -243,8 +243,8 @@ for r in releases:
 
   local t
   for t in "${STAGING_TEMPS[@]:-}"; do
-    [[ -n "$t" ]] || continue
-    rm -f -- "$t" 2>/dev/null || true
+    [[ -n "$t" && "$t" != "/" ]] || continue
+    rm -rf -- "$t" 2>/dev/null || true
   done
 
   if [[ -n "$RUN_TMP" && "$RUN_TMP" != "/" && -d "$RUN_TMP" ]]; then
@@ -955,7 +955,9 @@ run_local_checks() {
   CLIPPY_STATUS="pass"
 
   info "running cargo test --locked (jobs=${JOBS})"
-  PATH="$host_path" \
+  # Keep TMPDIR short (/tmp) during cargo test so Unix-domain socket test paths stay under Linux's 108-byte SUN_LEN.
+  TMPDIR="/tmp" \
+    PATH="$host_path" \
     CARGO_INCREMENTAL=0 \
     CARGO_BUILD_JOBS="$JOBS" \
     CARGO_PROFILE_DEV_DEBUG=line-tables-only \
@@ -1214,11 +1216,17 @@ PY
   fi
 
   local smoke_home="$RUN_TMP/smoke-home"
-  local no_gui_rt="$RUN_TMP/smoke-rt"
+  local no_gui_rt="$RUN_TMP/rt"
   local old_umask
   old_umask="$(umask)"
   umask 077
-  mkdir -p -- "$smoke_home" "$no_gui_rt"
+  mkdir -p -- "$smoke_home"
+  if [[ "${#no_gui_rt}" -gt 85 ]]; then
+    no_gui_rt="$(mktemp -d /tmp/omatainer-rt.XXXXXX)"
+    register_staging_temp "$no_gui_rt"
+  else
+    mkdir -p -- "$no_gui_rt"
+  fi
   umask "$old_umask"
   if HOME="$smoke_home" XDG_RUNTIME_DIR="" OMATAINER_RUNTIME_DIR="$no_gui_rt" "$BIN_PATH" ctl status >/dev/null 2>&1; then
     die "ctl status with no running GUI should exit non-zero"
