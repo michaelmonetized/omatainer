@@ -1698,12 +1698,17 @@ EOF
 import pathlib, re, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
 parts = []
-for fn in ("log_line", "die", "run_unlocked", "cleanup", "verify_tag_pinned"):
+for fn in ("log_line", "info", "die", "run_unlocked", "cleanup", "verify_tag_pinned", "create_annotated_release_tag"):
     m = re.search(rf"^{fn}\(\) \{{.*?^\}}", src, re.M | re.S)
     assert m, f"failed to extract {fn}() from release-local.sh"
     parts.append(m.group(0))
+readonly_lines = [
+    ln for ln in src.splitlines()
+    if ln.startswith("readonly EXPECTED_GIT_AUTHOR_")
+]
+assert len(readonly_lines) == 2, f"expected 2 EXPECTED_GIT_AUTHOR_* readonly lines, got {readonly_lines}"
 pathlib.Path(sys.argv[2]).write_text(
-    "#!/usr/bin/env bash\nset -euo pipefail\n" + "\n".join(parts) + "\n",
+    "#!/usr/bin/env bash\nset -euo pipefail\n" + "\n".join(readonly_lines + parts) + "\n",
     encoding="utf-8",
 )
 PY
@@ -1825,7 +1830,30 @@ PY
   fi
   grep -Fq "resolves to commit ${bad_sha}" "$cln_err" || fail "verify_tag_pinned() mismatch error unclear: $(cat "$cln_err")"
 
-  pass "release-local.sh offline --publish guards, verify_tag_pinned(), default isolation, and draft-only cleanup trap"
+  # i.6) create_annotated_release_tag() works even with conflicting ambient GIT_AUTHOR_NAME/EMAIL
+  local head_sha=""
+  head_sha="$(git -C "$repo" rev-parse HEAD)"
+  GIT_AUTHOR_NAME="Ambient Wrong" GIT_AUTHOR_EMAIL="ambient@example.com" \
+    GIT_COMMITTER_NAME="Ambient Wrong" GIT_COMMITTER_EMAIL="ambient@example.com" \
+    bash -c '
+      source "$1"
+      ROOT="$2"
+      TAG="$3"
+      EXPECTED_COMMIT_SHA="$4"
+      LOG_FILE=""
+      C_CYAN=""
+      C_RESET=""
+      create_annotated_release_tag
+    ' _ "$helper_fn" "$repo" "$repo_tag" "$head_sha" >/dev/null || fail "create_annotated_release_tag() failed"
+  local tag_check=""
+  tag_check="$(git -C "$repo" for-each-ref --format='%(objecttype)|%(taggername)|%(taggeremail)' "refs/tags/${repo_tag}")"
+  [[ "$tag_check" == "tag|Michael C. Hurley|<michaelmonetized@gmail.com>" ]] \
+    || fail "create_annotated_release_tag() produced wrong tagger metadata: ${tag_check}"
+  [[ "$(git -C "$repo" rev-parse "refs/tags/${repo_tag}^{commit}")" == "$head_sha" ]] \
+    || fail "create_annotated_release_tag() pointed to wrong commit"
+  git -C "$repo" tag -d "$repo_tag" >/dev/null 2>&1
+
+  pass "release-local.sh offline --publish guards, verify_tag_pinned(), tag creation, default isolation, and draft-only cleanup trap"
 }
 
 test_check_release_integrity_negative_fixtures() {

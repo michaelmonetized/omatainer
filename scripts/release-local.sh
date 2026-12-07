@@ -29,8 +29,8 @@ readonly -a REQUIRED_DT_NEEDED=(
   libc.so.6
 )
 readonly MAX_GLIBC_VERSION="2.35"
-readonly GIT_AUTHOR_NAME="Michael C. Hurley"
-readonly GIT_AUTHOR_EMAIL="michaelmonetized@gmail.com"
+readonly EXPECTED_GIT_AUTHOR_NAME="Michael C. Hurley"
+readonly EXPECTED_GIT_AUTHOR_EMAIL="michaelmonetized@gmail.com"
 readonly SEMVER_RE='^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
 readonly TARGET_RE='^[a-z0-9_]+-[a-z0-9_]+-[a-z0-9_]+(-[a-z0-9_]+)?$'
 readonly NETWORK_RE='^[a-zA-Z0-9._:/=-]+$'
@@ -874,7 +874,7 @@ preflight_publish() {
     die "detected changes under .github/workflows; workflow files must remain untouched"
   fi
 
-  local expected_id="${GIT_AUTHOR_NAME}|${GIT_AUTHOR_EMAIL}|${GIT_AUTHOR_NAME}|${GIT_AUTHOR_EMAIL}"
+  local expected_id="${EXPECTED_GIT_AUTHOR_NAME}|${EXPECTED_GIT_AUTHOR_EMAIL}|${EXPECTED_GIT_AUTHOR_NAME}|${EXPECTED_GIT_AUTHOR_EMAIL}"
   local commit_ids=""
   commit_ids="$(git -C "$ROOT" log --format='%H %an|%ae|%cn|%ce' refs/remotes/origin/main..HEAD)"
   local head_id=""
@@ -922,9 +922,9 @@ preflight_publish() {
     local_tag_exists=1
     local tag_meta=""
     tag_meta="$(git -C "$ROOT" for-each-ref --format='%(objecttype)|%(taggername)|%(taggeremail)|%(objectname)' "refs/tags/${TAG}")"
-    local expected_tag_prefix="tag|${GIT_AUTHOR_NAME}|<${GIT_AUTHOR_EMAIL}>|"
+    local expected_tag_prefix="tag|${EXPECTED_GIT_AUTHOR_NAME}|<${EXPECTED_GIT_AUTHOR_EMAIL}>|"
     if [[ "$tag_meta" != "${expected_tag_prefix}"* ]]; then
-      die "existing local tag ${TAG} is not an annotated tag by ${GIT_AUTHOR_NAME} <${GIT_AUTHOR_EMAIL}> (got: ${tag_meta})"
+      die "existing local tag ${TAG} is not an annotated tag by ${EXPECTED_GIT_AUTHOR_NAME} <${EXPECTED_GIT_AUTHOR_EMAIL}> (got: ${tag_meta})"
     fi
     local tag_commit=""
     tag_commit="$(git -C "$ROOT" rev-parse "refs/tags/${TAG}^{commit}")"
@@ -1839,6 +1839,21 @@ print(obj["type"], obj["sha"], sep="\t")
   die "failed to verify remote tag ${TAG} resolves to ${EXPECTED_COMMIT_SHA}"
 }
 
+create_annotated_release_tag() {
+  if ! git -C "$ROOT" show-ref --verify --quiet "refs/tags/${TAG}"; then
+    info "creating annotated tag ${TAG} as ${EXPECTED_GIT_AUTHOR_NAME}"
+    env \
+      "GIT_AUTHOR_NAME=${EXPECTED_GIT_AUTHOR_NAME}" \
+      "GIT_AUTHOR_EMAIL=${EXPECTED_GIT_AUTHOR_EMAIL}" \
+      "GIT_COMMITTER_NAME=${EXPECTED_GIT_AUTHOR_NAME}" \
+      "GIT_COMMITTER_EMAIL=${EXPECTED_GIT_AUTHOR_EMAIL}" \
+      git -C "$ROOT" \
+      -c "user.name=${EXPECTED_GIT_AUTHOR_NAME}" \
+      -c "user.email=${EXPECTED_GIT_AUTHOR_EMAIL}" \
+      tag -a "$TAG" -m "omatainer ${TAG}" "$EXPECTED_COMMIT_SHA"
+  fi
+}
+
 publish_github_release() {
   info "re-verifying git state and staged artifacts before publishing ${TAG}"
 
@@ -1872,19 +1887,11 @@ publish_github_release() {
   assert_workflow_disabled
   assert_no_existing_release
 
-  if ! git -C "$ROOT" show-ref --verify --quiet "refs/tags/${TAG}"; then
-    info "creating annotated tag ${TAG} as ${GIT_AUTHOR_NAME}"
-    GIT_AUTHOR_NAME="$GIT_AUTHOR_NAME" \
-      GIT_AUTHOR_EMAIL="$GIT_AUTHOR_EMAIL" \
-      GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" \
-      GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL" \
-      git -C "$ROOT" -c "user.name=${GIT_AUTHOR_NAME}" -c "user.email=${GIT_AUTHOR_EMAIL}" \
-      tag -a "$TAG" -m "omatainer ${TAG}" "$EXPECTED_COMMIT_SHA"
-  fi
+  create_annotated_release_tag
 
   local tag_meta=""
   tag_meta="$(git -C "$ROOT" for-each-ref --format='%(objecttype)|%(taggername)|%(taggeremail)|%(objectname)' "refs/tags/${TAG}")"
-  local expected_tag_prefix="tag|${GIT_AUTHOR_NAME}|<${GIT_AUTHOR_EMAIL}>|"
+  local expected_tag_prefix="tag|${EXPECTED_GIT_AUTHOR_NAME}|<${EXPECTED_GIT_AUTHOR_EMAIL}>|"
   if [[ "$tag_meta" != "${expected_tag_prefix}"* ]]; then
     die "local tag ${TAG} failed annotated tagger check: ${tag_meta}"
   fi
