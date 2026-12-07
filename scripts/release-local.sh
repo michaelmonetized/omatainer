@@ -1382,7 +1382,7 @@ verify_sandbox_installs() {
   mkdir -p -- "$sb_root" "$sb_tmp" "$no_py_bin"
 
   local -a core_cmds=(
-    bash sh uname dirname basename pwd id getent grep awk sed tr cut head tail wc
+    bash sh uname dirname basename pwd id getent grep awk sed tr cut head tail wc cat
     mktemp mkdir cp chmod mv rm rmdir stat readlink find tar gzip sha256sum cmp
   )
   make_allowlist_bin_dir "$no_py_bin" "${core_cmds[@]}"
@@ -2119,7 +2119,7 @@ print(" ".join(runs))
   local live_tmp="$pub_dir/live-tmp"
   mkdir -p -- "$live_bin" "$live_home" "$live_tmp"
   make_allowlist_bin_dir "$live_bin" \
-    bash sh uname dirname basename pwd id getent grep awk sed tr cut head tail wc \
+    bash sh uname dirname basename pwd id getent grep awk sed tr cut head tail wc cat \
     mktemp mkdir cp chmod mv rm rmdir stat readlink find tar gzip sha256sum cmp curl sleep
 
   local live_script="$pub_dir/install.sh"
