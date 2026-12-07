@@ -86,6 +86,8 @@ FMT_STATUS="skipped"
 CLIPPY_STATUS="skipped"
 CARGO_TEST_STATUS="skipped"
 INSTALL_TEST_STATUS="skipped"
+INTEGRITY_STATUS="not-run"
+WORKFLOW_STATE="not-checked"
 ELF_SUMMARY="not-run"
 SANDBOX_STATUS="not-run"
 PUBLIC_VERIFY_STATUS="not-run"
@@ -153,7 +155,7 @@ info() {
 }
 
 init_color_env() {
-  if [[ ! -t 1 || -n "${NO_COLOR:-}" ]]; then
+  if [[ ! -t 1 || ! -t 2 || -n "${NO_COLOR:-}" ]]; then
     export NO_COLOR=1
     export CARGO_TERM_COLOR=never
     export BUILDKIT_PROGRESS=plain
@@ -163,7 +165,7 @@ init_color_env() {
 has_control_chars() {
   local val="$1"
   [[ "$val" == *$'\n'* || "$val" == *$'\r'* ]] && return 0
-  printf '%s' "$val" | LC_ALL=C grep -q '[[:cntrl:]]'
+  LC_ALL=C bash -c '[[ "$1" =~ [[:cntrl:]] ]]' _ "$val"
 }
 
 validate_semver_tag() {
@@ -199,10 +201,17 @@ register_staging_temp() {
 }
 
 cleanup() {
+  local exit_code=$?
   if [[ "$CLEANUP_DONE" -eq 1 ]]; then
     return 0
   fi
   CLEANUP_DONE=1
+
+  if [[ "$exit_code" -ne 0 ]]; then
+    log_line "ERROR: exiting with status=${exit_code}"
+  else
+    log_line "EXIT: status=0"
+  fi
 
   if [[ -n "$CONTAINER_NAME" && -n "$RUNTIME" ]]; then
     run_unlocked "$RUNTIME" rm -f "$CONTAINER_NAME" >/dev/null 2>&1 || true
@@ -229,15 +238,15 @@ for r in releases:
     if r.get("tag_name") == tag and r.get("draft") is True:
         print(r["id"])
 ' "$TAG" 2>/dev/null || true)"
-      local oid
-      for oid in $orphan_ids; do
+      local oid=""
+      while IFS= read -r oid; do
         if [[ "$oid" =~ ^[0-9]+$ ]]; then
           printf 'warning: removing partial draft release id %s (git tag %s intentionally preserved)\n' \
             "$oid" "$TAG" >&2
           log_line "WARN: removing partial draft release id ${oid} (preserving tag ${TAG})"
           run_unlocked gh api -X DELETE "repos/${REPO_SLUG}/releases/${oid}" >/dev/null 2>&1 || true
         fi
-      done
+      done <<< "$orphan_ids"
     fi
   fi
 
@@ -421,7 +430,10 @@ canonicalize_dir_arg() {
     die "${label} contains invalid control characters"
   fi
 
-  local stripped="${raw%/}"
+  local stripped="$raw"
+  while [[ "$stripped" == */ && "$stripped" != "/" ]]; do
+    stripped="${stripped%/}"
+  done
   [[ -n "$stripped" ]] || stripped="/"
   if [[ "$stripped" != /* ]]; then
     stripped="${CALLER_PWD}/${stripped}"
@@ -436,7 +448,10 @@ from pathlib import Path
 
 raw_path = sys.argv[1]
 label = sys.argv[2]
-p = Path(os.path.normpath(raw_path))
+norm = os.path.normpath(raw_path)
+if norm.startswith("//"):
+    norm = "/" + norm.lstrip("/")
+p = Path(norm)
 
 # Check every existing ancestor and the target itself for symlinks.
 cur = Path("/")
@@ -577,8 +592,8 @@ validate_paths_and_env() {
       die "refusing unsafe directory path: $p"
     fi
   done
-  if [[ "$CACHE_DIR" == "$OUT_DIR" ]]; then
-    die "--cache-dir and --out-dir must be distinct directories (both resolved to $CACHE_DIR)"
+  if [[ "$CACHE_DIR" == "$OUT_DIR" || "$CACHE_DIR" == "$OUT_DIR/"* || "$OUT_DIR" == "$CACHE_DIR/"* ]]; then
+    die "--cache-dir ($CACHE_DIR) and --out-dir ($OUT_DIR) must be distinct non-overlapping directories"
   fi
   if [[ "$CACHE_DIR" == "/tmp" || "$CACHE_DIR" == "/tmp/"* || "$CACHE_DIR" == "/dev/shm" || "$CACHE_DIR" == "/dev/shm/"* ]]; then
     die "--cache-dir must be on persistent disk, not under /tmp or /dev/shm: $CACHE_DIR"
@@ -788,6 +803,41 @@ print(" ".join(ids))
   fi
 }
 
+assert_workflow_disabled() {
+  local wf_state=""
+  wf_state="$(run_unlocked gh api "repos/${REPO_SLUG}/actions/workflows/release.yml" --jq '.state')" \
+    || die "failed to query .github/workflows/release.yml state via GitHub API; refusing to proceed fail-open"
+  WORKFLOW_STATE="$wf_state"
+  case "$wf_state" in
+    disabled_manually|disabled_inactivity|disabled_fork)
+      ;;
+    active)
+      die ".github/workflows/release.yml is still active on GitHub; run 'gh workflow disable release.yml' before --publish"
+      ;;
+    *)
+      die ".github/workflows/release.yml returned unexpected state '${wf_state}'; expected disabled_manually before --publish"
+      ;;
+  esac
+
+  local runs_json=""
+  runs_json="$(run_unlocked gh api "repos/${REPO_SLUG}/actions/workflows/release.yml/runs?per_page=10")" \
+    || die "failed to query GitHub Actions runs for release.yml; refusing to proceed fail-open"
+  local active_runs=""
+  active_runs="$(python3 -I -B -c '
+import json, sys
+data = json.loads(sys.argv[1])
+active = [
+    str(r.get("id"))
+    for r in data.get("workflow_runs", [])
+    if r.get("status") in ("queued", "in_progress", "waiting", "pending", "requested")
+]
+print(" ".join(active))
+' "$runs_json")" || die "failed to parse GitHub Actions runs JSON for release.yml"
+  if [[ -n "$active_runs" ]]; then
+    die "found active GitHub Actions runs for release.yml (ids: ${active_runs}); wait for them to stop before --publish"
+  fi
+}
+
 preflight_publish() {
   info "running fail-fast publish preflight for ${TAG}"
 
@@ -805,7 +855,7 @@ preflight_publish() {
 
   local origin_url=""
   origin_url="$(git -C "$ROOT" remote get-url origin 2>/dev/null || true)"
-  if ! LC_ALL=C bash -c '[[ "$1" =~ ^(git@github\.com:|https://github\.com/)michaelmonetized/omatainer(\.git)?$ ]]' _ "$origin_url"; then
+  if ! LC_ALL=C bash -c '[[ "$1" =~ ^(git@github\.com:|https://github\.com/)'"${REPO_SLUG}"'(\.git)?$ ]]' _ "$origin_url"; then
     die "origin remote ('$origin_url') does not match ${REPO_SLUG}"
   fi
 
@@ -859,22 +909,7 @@ preflight_publish() {
   run_unlocked gh auth status >/dev/null 2>&1 \
     || die "gh CLI is not authenticated; run 'gh auth login' before --publish"
 
-  local wf_state=""
-  wf_state="$(run_unlocked gh api "repos/${REPO_SLUG}/actions/workflows/release.yml" --jq '.state' 2>/dev/null || echo unknown)"
-  if [[ "$wf_state" == "active" ]]; then
-    die ".github/workflows/release.yml is still active on GitHub; run 'gh workflow disable release.yml' before --publish"
-  fi
-  local active_runs=""
-  active_runs="$(run_unlocked gh api "repos/${REPO_SLUG}/actions/workflows/release.yml/runs?per_page=10" 2>/dev/null | python3 -I -B -c '
-import json, sys
-data = json.load(sys.stdin)
-active = [str(r.get("id")) for r in data.get("workflow_runs", []) if r.get("status") in ("queued", "in_progress", "waiting", "pending", "requested")]
-print(" ".join(active))
-' || true)"
-  if [[ -n "$active_runs" ]]; then
-    die "found active GitHub Actions runs for release.yml (ids: ${active_runs}); wait for them to stop before --publish"
-  fi
-
+  assert_workflow_disabled
   assert_no_existing_release
 
   EXPECTED_COMMIT_SHA="$(git -C "$ROOT" rev-parse HEAD)"
@@ -916,13 +951,14 @@ print(" ".join(active))
     fi
   fi
 
-  info "publish preflight passed (HEAD=${EXPECTED_COMMIT_SHA}, workflow=${wf_state})"
+  info "publish preflight passed (HEAD=${EXPECTED_COMMIT_SHA}, workflow=${WORKFLOW_STATE})"
 }
 
 run_local_checks() {
   info "running release integrity and release-notes self-tests"
   python3 -I -B "$ROOT/scripts/check-release-integrity.py" --root "$ROOT" --expected-tag "$TAG"
   python3 -I -B "$ROOT/scripts/render-release-notes.py" --self-test
+  INTEGRITY_STATUS="pass"
 
   if [[ "$SKIP_CHECKS" -eq 1 ]]; then
     warn "skipping slow host cargo/test-install checks (--skip-checks; build-only mode)"
@@ -947,27 +983,51 @@ run_local_checks() {
   if [[ "$STRICT_CLIPPY" -eq 1 ]]; then
     clippy_args+=(-- -D warnings)
   fi
+  local clippy_log="$RUN_TMP/clippy.log"
   PATH="$host_path" \
     CARGO_INCREMENTAL=0 \
     CARGO_BUILD_JOBS="$JOBS" \
     CARGO_PROFILE_DEV_DEBUG=line-tables-only \
-    run_low_prio "$TOOLCHAIN_REAL/bin/cargo" "${clippy_args[@]}"
-  CLIPPY_STATUS="pass"
+    run_low_prio "$TOOLCHAIN_REAL/bin/cargo" "${clippy_args[@]}" >"$clippy_log" 2>&1 || {
+      cat -- "$clippy_log" >&2
+      die "cargo clippy --locked --all-targets failed"
+    }
+  cat -- "$clippy_log" >&2
+  local clippy_warns=""
+  clippy_warns="$(grep -c '^warning:' "$clippy_log" || true)"
+  CLIPPY_STATUS="pass (0 errors, ${clippy_warns} warnings)"
+  log_line "CHECK: cargo_clippy=${CLIPPY_STATUS}"
 
   info "running cargo test --locked (jobs=${JOBS})"
   # Keep TMPDIR short (/tmp) during cargo test so Unix-domain socket test paths stay under Linux's 108-byte SUN_LEN.
+  local test_log="$RUN_TMP/cargo-test.log"
   TMPDIR="/tmp" \
     PATH="$host_path" \
     CARGO_INCREMENTAL=0 \
     CARGO_BUILD_JOBS="$JOBS" \
     CARGO_PROFILE_DEV_DEBUG=line-tables-only \
     CARGO_PROFILE_TEST_DEBUG=line-tables-only \
-    run_low_prio "$TOOLCHAIN_REAL/bin/cargo" test --manifest-path "$ROOT/Cargo.toml" --locked
-  CARGO_TEST_STATUS="pass"
+    run_low_prio "$TOOLCHAIN_REAL/bin/cargo" test --manifest-path "$ROOT/Cargo.toml" --locked >"$test_log" 2>&1 || {
+      cat -- "$test_log" >&2
+      die "cargo test --locked failed"
+    }
+  cat -- "$test_log"
+  local test_summary=""
+  test_summary="$(grep -E '^test result:' "$test_log" | tail -n 1 || true)"
+  CARGO_TEST_STATUS="pass (${test_summary:-ok})"
+  log_line "CHECK: cargo_test=${CARGO_TEST_STATUS}"
 
   info "running sandboxed installer test suite (scripts/test-install.sh)"
-  run_unlocked bash "$ROOT/scripts/test-install.sh"
-  INSTALL_TEST_STATUS="pass"
+  local inst_log="$RUN_TMP/test-install.log"
+  run_unlocked bash "$ROOT/scripts/test-install.sh" >"$inst_log" 2>&1 || {
+    cat -- "$inst_log" >&2
+    die "scripts/test-install.sh failed"
+  }
+  cat -- "$inst_log"
+  local pass_cnt=""
+  pass_cnt="$(grep -c '^PASS: ' "$inst_log" || true)"
+  INSTALL_TEST_STATUS="pass (${pass_cnt} passed)"
+  log_line "CHECK: test_install=${INSTALL_TEST_STATUS}"
 }
 
 build_in_container() {
@@ -1002,6 +1062,9 @@ build_in_container() {
   if [[ "$need_build" -eq 1 ]]; then
     info "building Ubuntu 22.04 builder image (${BUILDER_IMAGE})"
     local -a build_args=(build --platform linux/amd64 -t "$BUILDER_IMAGE")
+    if [[ "$REBUILD_IMAGE" -eq 1 ]]; then
+      build_args+=(--no-cache)
+    fi
     if [[ "$RUNTIME_FLAVOR" == "podman" ]]; then
       build_args+=(--pull=missing)
     elif ! run_unlocked "$RUNTIME" image inspect "$CONTAINER_IMAGE" >/dev/null 2>&1; then
@@ -1155,13 +1218,13 @@ verify_elf_and_cli() {
   local ldd_out=""
   ldd_out="$(LC_ALL=C ldd -- "$BIN_PATH")" || die "ldd failed on $BIN_PATH"
   if grep -Fq "not found" <<< "$ldd_out"; then
-    die "ldd reported missing shared libraries on $BIN_PATH:\n$ldd_out"
+    die "ldd reported missing shared libraries on $BIN_PATH:"$'\n'"$ldd_out"
   fi
 
   local abi_out=""
   abi_out="$(LC_ALL=C python3 -I -B - "$BIN_PATH" "$MAX_GLIBC_VERSION" \
     "$(IFS=,; printf '%s' "${ALLOWED_DT_NEEDED[*]}")" \
-    "$(IFS=,; printf '%s' "${REQUIRED_DT_NEEDED[*]}")" <<'PY'
+    "$(IFS=,; printf '%s' "${REQUIRED_DT_NEEDED[*]}")" 2>&1 <<'PY'
 import re, subprocess, sys
 
 bin_path = sys.argv[1]
@@ -1203,6 +1266,7 @@ PY
 )" || die "ELF ABI verification failed: ${abi_out}"
   ELF_SUMMARY="$abi_out"
   printf '    ABI: %s\n' "$ELF_SUMMARY"
+  log_line "ABI: ${ELF_SUMMARY}"
 
   local actual_ver=""
   actual_ver="$("$BIN_PATH" --version)"
@@ -1231,6 +1295,20 @@ PY
   if HOME="$smoke_home" XDG_RUNTIME_DIR="" OMATAINER_RUNTIME_DIR="$no_gui_rt" "$BIN_PATH" ctl status >/dev/null 2>&1; then
     die "ctl status with no running GUI should exit non-zero"
   fi
+}
+
+validate_sha256sums_format() {
+  local sums_path="$1"
+  python3 -I -B - "$sums_path" "$TARBALL_NAME" <<'PY'
+import pathlib, re, sys
+lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
+expected = [sys.argv[2], "install.sh"]
+if len(lines) != 2:
+    raise SystemExit(f"expected 2 lines in SHA256SUMS, got {len(lines)}")
+for line, fname in zip(lines, expected):
+    if not re.fullmatch(r"[0-9a-f]{64}  " + re.escape(fname), line):
+        raise SystemExit(f"malformed SHA256SUMS line for {fname}: {line!r}")
+PY
 }
 
 package_and_render_release() {
@@ -1309,16 +1387,7 @@ package_and_render_release() {
     sha256sum -c --strict SHA256SUMS >/dev/null
   )
 
-  python3 -I -B - "$STAGE_DIST/SHA256SUMS" "$TARBALL_NAME" <<'PY'
-import pathlib, re, sys
-lines = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8").splitlines()
-expected = [sys.argv[2], "install.sh"]
-if len(lines) != 2:
-    raise SystemExit(f"expected 2 lines in SHA256SUMS, got {len(lines)}")
-for line, fname in zip(lines, expected):
-    if not re.fullmatch(r"[0-9a-f]{64}  " + re.escape(fname), line):
-        raise SystemExit(f"malformed SHA256SUMS line for {fname}: {line!r}")
-PY
+  validate_sha256sums_format "$STAGE_DIST/SHA256SUMS"
 
   local bad_stage=""
   bad_stage="$(find -P "$STAGE_DIST" -mindepth 1 \( -type l -o ! -type f \))"
@@ -1636,9 +1705,9 @@ write_manifest_json() {
   local published_flag="$1"
   local manifest_tmp="$RUN_TMP/release-manifest.json"
   python3 -I -B - "$manifest_tmp" "$STAGE_DIST" "$OUT_DIR" "$TARBALL_NAME" \
-    "$TAG" "$VERSION" "$TARGET" "$EXPECTED_COMMIT_SHA" "$SOURCE_DATE_EPOCH_VAL" \
+    "$REPO_SLUG" "$TAG" "$VERSION" "$TARGET" "$EXPECTED_COMMIT_SHA" "$SOURCE_DATE_EPOCH_VAL" \
     "$TAG_OBJECT_SHA" "$CREATED_DRAFT_ID" "$RELEASE_URL" "$published_flag" \
-    "$FMT_STATUS" "$CLIPPY_STATUS" "$CARGO_TEST_STATUS" "$INSTALL_TEST_STATUS" \
+    "$INTEGRITY_STATUS" "$WORKFLOW_STATE" "$FMT_STATUS" "$CLIPPY_STATUS" "$CARGO_TEST_STATUS" "$INSTALL_TEST_STATUS" \
     "$ELF_SUMMARY" "$SANDBOX_STATUS" "$PUBLIC_VERIFY_STATUS" <<'PY'
 import hashlib, json, pathlib, sys
 from datetime import datetime, timezone
@@ -1647,9 +1716,9 @@ out_tmp = pathlib.Path(sys.argv[1])
 stage_dist = pathlib.Path(sys.argv[2])
 out_dir = pathlib.Path(sys.argv[3])
 tarball = sys.argv[4]
-tag, version, target, commit_sha, sde = sys.argv[5:10]
-tag_obj_sha, release_id, release_url, pub_flag = sys.argv[10:14]
-fmt_st, clippy_st, test_st, inst_st, elf_sum, sb_st, pub_st = sys.argv[14:21]
+repo_slug, tag, version, target, commit_sha, sde = sys.argv[5:11]
+tag_obj_sha, release_id, release_url, pub_flag = sys.argv[11:15]
+integ_st, wf_st, fmt_st, clippy_st, test_st, inst_st, elf_sum, sb_st, pub_st = sys.argv[15:24]
 
 assets = {}
 for name in (tarball, "install.sh", "SHA256SUMS"):
@@ -1663,7 +1732,7 @@ for name in (tarball, "install.sh", "SHA256SUMS"):
 payload = {
     "schema_version": 1,
     "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    "repo": "michaelmonetized/omatainer",
+    "repo": repo_slug,
     "tag": tag,
     "version": version,
     "target": target,
@@ -1673,7 +1742,9 @@ payload = {
     "release_id": int(release_id) if release_id.isdigit() else None,
     "release_url": release_url or None,
     "published": pub_flag == "1",
+    "workflow_state": wf_st,
     "checks": {
+        "release_integrity": integ_st,
         "cargo_fmt": fmt_st,
         "cargo_clippy": clippy_st,
         "cargo_test": test_st,
@@ -1730,7 +1801,7 @@ tag = sys.argv[2]
 if not isinstance(d, dict) or d.get("ref") != f"refs/tags/{tag}":
     sys.exit(1)
 obj = d["object"]
-print(f"{obj[\"type\"]}\t{obj[\"sha\"]}")
+print(obj["type"], obj["sha"], sep="\t")
 ' "$ref_json" "$TAG" 2>/dev/null)"; then
         local obj_type="" obj_sha="" hops=0 deref_ok=1
         IFS=$'\t' read -r obj_type obj_sha <<< "$parsed"
@@ -1748,7 +1819,7 @@ print(f"{obj[\"type\"]}\t{obj[\"sha\"]}")
           next_parsed="$(python3 -I -B -c '
 import json, sys
 obj = json.loads(sys.argv[1])["object"]
-print(f"{obj[\"type\"]}\t{obj[\"sha\"]}")
+print(obj["type"], obj["sha"], sep="\t")
 ' "$tag_json")" || { deref_ok=0; break; }
           IFS=$'\t' read -r obj_type obj_sha <<< "$next_parsed"
         done
@@ -1761,7 +1832,9 @@ print(f"{obj[\"type\"]}\t{obj[\"sha\"]}")
       fi
     fi
     attempt=$((attempt + 1))
-    [[ "$attempt" -le 5 ]] && sleep 2
+    if [[ "$attempt" -le 5 ]]; then
+      sleep 2
+    fi
   done
   die "failed to verify remote tag ${TAG} resolves to ${EXPECTED_COMMIT_SHA}"
 }
@@ -1772,6 +1845,11 @@ publish_github_release() {
   local dirty=""
   dirty="$(git -C "$ROOT" status --porcelain=v1 --untracked-files=all)"
   [[ -z "$dirty" ]] || die "working tree became dirty during build; aborting --publish"
+
+  local cur_ref=""
+  cur_ref="$(git -C "$ROOT" symbolic-ref --quiet HEAD 2>/dev/null || true)"
+  [[ "$cur_ref" == "refs/heads/main" ]] \
+    || die "branch changed during build (expected refs/heads/main, got '${cur_ref:-detached HEAD}'); aborting --publish"
 
   local cur_sha=""
   cur_sha="$(git -C "$ROOT" rev-parse HEAD)"
@@ -1791,6 +1869,7 @@ publish_github_release() {
   cmp -s "$STAGE_DIST/install.sh" "$OUT_DIR/install.sh" || die "install.sh parity mismatch before upload"
   cmp -s "$STAGE_DIST/SHA256SUMS" "$OUT_DIR/SHA256SUMS" || die "SHA256SUMS parity mismatch before upload"
 
+  assert_workflow_disabled
   assert_no_existing_release
 
   if ! git -C "$ROOT" show-ref --verify --quiet "refs/tags/${TAG}"; then
@@ -1891,7 +1970,9 @@ sys.exit(0 if seen == set(expected.keys()) else 1)
       fi
     fi
     attempt=$((attempt + 1))
-    [[ "$attempt" -le 5 ]] && sleep 2
+    if [[ "$attempt" -le 5 ]]; then
+      sleep 2
+    fi
   done
 
   if [[ "$verified" -ne 1 || ! "$CREATED_DRAFT_ID" =~ ^[0-9]+$ ]]; then
@@ -1901,38 +1982,46 @@ sys.exit(0 if seen == set(expected.keys()) else 1)
   verify_tag_pinned
 
   info "publishing GitHub Release ${TAG} (id=${CREATED_DRAFT_ID})"
-  local pub_ok=0
+  local pub_ok=0 last_patch_err="" patch_out=""
   attempt=1
   while [[ "$attempt" -le 5 ]]; do
+    patch_out=""
     if [[ "$is_prerelease" -eq 1 ]]; then
-      if run_unlocked gh api -X PATCH "repos/${REPO_SLUG}/releases/${CREATED_DRAFT_ID}" \
-        -F draft=false -F prerelease=true -f make_latest=false >/dev/null 2>&1; then
+      if patch_out="$(run_unlocked gh api -X PATCH "repos/${REPO_SLUG}/releases/${CREATED_DRAFT_ID}" \
+        -F draft=false -F prerelease=true -f make_latest=false 2>&1)"; then
         pub_ok=1
         PUBLISHED=1
         break
       fi
     else
-      if run_unlocked gh api -X PATCH "repos/${REPO_SLUG}/releases/${CREATED_DRAFT_ID}" \
-        -F draft=false -F prerelease=false -f make_latest=true >/dev/null 2>&1; then
+      if patch_out="$(run_unlocked gh api -X PATCH "repos/${REPO_SLUG}/releases/${CREATED_DRAFT_ID}" \
+        -F draft=false -F prerelease=false -f make_latest=true 2>&1)"; then
         pub_ok=1
         PUBLISHED=1
         break
       fi
     fi
+    last_patch_err="$(tr '\r\n' '  ' <<< "$patch_out" | sed 's/[[:space:]]\+/ /g; s/^ //; s/ $//')"
+    warn "publish PATCH attempt ${attempt}/5 failed (${last_patch_err:-unknown error}); checking live draft state"
     if [[ "$(run_unlocked gh api "repos/${REPO_SLUG}/releases/${CREATED_DRAFT_ID}" --jq '.draft' 2>/dev/null || echo unknown)" == "false" ]]; then
       pub_ok=1
       PUBLISHED=1
       break
     fi
     attempt=$((attempt + 1))
-    [[ "$attempt" -le 5 ]] && sleep 2
+    if [[ "$attempt" -le 5 ]]; then
+      sleep 2
+    fi
   done
 
   if [[ "$pub_ok" -ne 1 ]]; then
-    die "failed to publish draft release ${CREATED_DRAFT_ID} for ${TAG}"
+    die "failed to publish draft release ${CREATED_DRAFT_ID} for ${TAG} (${last_patch_err:-unknown error})"
   fi
 
-  RELEASE_URL="$(run_unlocked gh api "repos/${REPO_SLUG}/releases/${CREATED_DRAFT_ID}" --jq '.html_url' 2>/dev/null || printf 'https://github.com/%s/releases/tag/%s' "$REPO_SLUG" "$TAG")"
+  RELEASE_URL="$(run_unlocked gh api "repos/${REPO_SLUG}/releases/${CREATED_DRAFT_ID}" --jq '.html_url' 2>/dev/null || true)"
+  if [[ -z "$RELEASE_URL" ]]; then
+    RELEASE_URL="https://github.com/${REPO_SLUG}/releases/tag/${TAG}"
+  fi
   write_manifest_json "1"
 }
 
@@ -1953,7 +2042,6 @@ curl_https_get() {
     --max-redirs 10 \
     --connect-timeout 15 \
     --max-time "$max_time" \
-    -H 'Cache-Control: no-cache' \
     "${extra[@]}" \
     -o "$dest" \
     -w '%{http_code}\t%{url_effective}' \
@@ -1961,6 +2049,29 @@ curl_https_get() {
   local code="" eff=""
   IFS=$'\t' read -r code eff <<< "$meta"
   [[ "$code" == "200" && -s "$dest" ]] || return 1
+  if [[ "$max_bytes" -gt 0 ]]; then
+    local sz=""
+    sz="$(wc -c < "$dest" | tr -d '[:space:]')"
+    [[ "$sz" =~ ^[0-9]+$ && "$sz" -le "$max_bytes" ]] || return 1
+  fi
+  printf '%s' "$eff"
+}
+
+curl_https_head_effective() {
+  local url="$1"
+  local meta=""
+  meta="$(run_unlocked curl \
+    --proto '=https' --proto-redir '=https' --tlsv1.2 \
+    -fsSLI \
+    --max-redirs 10 \
+    --connect-timeout 15 \
+    --max-time 30 \
+    -o /dev/null \
+    -w '%{http_code}\t%{url_effective}' \
+    -- "$url" 2>/dev/null)" || return 1
+  local code="" eff=""
+  IFS=$'\t' read -r code eff <<< "$meta"
+  [[ "$code" == "200" && -n "$eff" ]] || return 1
   printf '%s' "$eff"
 }
 
@@ -1970,24 +2081,28 @@ verify_public_release() {
   [[ "$TAG" == *-* ]] && is_prerelease=1
 
   local expected_inst="$ROOT/install.sh"
-  if [[ -n "$STAGE_DIST" && -f "$STAGE_DIST/install.sh" ]]; then
+  if [[ -n "$STAGE_DIST" && ! -L "$STAGE_DIST/install.sh" && -f "$STAGE_DIST/install.sh" && -s "$STAGE_DIST/install.sh" ]]; then
     expected_inst="$STAGE_DIST/install.sh"
-  elif [[ -f "$OUT_DIR/install.sh" ]]; then
-    expected_inst="$OUT_DIR/install.sh"
   fi
-  local expected_sums=""
-  if [[ -n "$STAGE_DIST" && -f "$STAGE_DIST/SHA256SUMS" ]]; then
+  [[ ! -L "$expected_inst" && -f "$expected_inst" && -s "$expected_inst" ]] \
+    || die "local reference install.sh missing or symlinked: $expected_inst"
+
+  local expected_sums="" expected_tb=""
+  if [[ -n "$STAGE_DIST" && ! -L "$STAGE_DIST/SHA256SUMS" && -f "$STAGE_DIST/SHA256SUMS" && -s "$STAGE_DIST/SHA256SUMS" \
+    && ! -L "$STAGE_DIST/$TARBALL_NAME" && -f "$STAGE_DIST/$TARBALL_NAME" && -s "$STAGE_DIST/$TARBALL_NAME" ]]; then
     expected_sums="$STAGE_DIST/SHA256SUMS"
-  elif [[ -f "$OUT_DIR/SHA256SUMS" ]]; then
-    expected_sums="$OUT_DIR/SHA256SUMS"
-  fi
-  local expected_tb=""
-  if [[ -n "$STAGE_DIST" && -f "$STAGE_DIST/$TARBALL_NAME" ]]; then
     expected_tb="$STAGE_DIST/$TARBALL_NAME"
-  elif [[ -f "$OUT_DIR/$TARBALL_NAME" ]]; then
+  elif [[ ! -L "$OUT_DIR/SHA256SUMS" && -f "$OUT_DIR/SHA256SUMS" && -s "$OUT_DIR/SHA256SUMS" \
+    && ! -L "$OUT_DIR/$TARBALL_NAME" && -f "$OUT_DIR/$TARBALL_NAME" && -s "$OUT_DIR/$TARBALL_NAME" ]] \
+    && grep -Fq "  ${TARBALL_NAME}" "$OUT_DIR/SHA256SUMS"; then
+    expected_sums="$OUT_DIR/SHA256SUMS"
     expected_tb="$OUT_DIR/$TARBALL_NAME"
   fi
+
   local expected_hero="$ROOT/docs/screenshots/omatainer-main.png"
+  [[ ! -L "$expected_hero" && -f "$expected_hero" && -s "$expected_hero" ]] \
+    || die "local reference hero screenshot missing or symlinked: $expected_hero"
+
   if [[ -z "$RELEASE_TITLE" ]]; then
     RELEASE_TITLE="$(python3 -I -B "$ROOT/scripts/render-release-notes.py" \
       --tag "$TAG" --changelog "$ROOT/CHANGELOG.md" --drafts-dir "$ROOT/drafts" \
@@ -2006,9 +2121,11 @@ verify_public_release() {
     last_reason=""
     local attempt_ok=1
 
-    # 1. Tag-pinned SHA256SUMS, install.sh, tarball
+    # 1. Fast metadata & tag-pinned small assets first (avoid re-downloading multi-MB tarball on retry)
     if ! curl_https_get "${dl_base}/SHA256SUMS" "$pub_dir/SHA256SUMS" 60 "$MAX_METADATA_BYTES" >/dev/null; then
       attempt_ok=0; last_reason="download failed: ${dl_base}/SHA256SUMS"
+    elif ! validate_sha256sums_format "$pub_dir/SHA256SUMS" >/dev/null 2>&1; then
+      attempt_ok=0; last_reason="downloaded SHA256SUMS failed strict 2-line format validation"
     elif [[ -n "$expected_sums" ]] && ! cmp -s "$expected_sums" "$pub_dir/SHA256SUMS"; then
       attempt_ok=0; last_reason="downloaded SHA256SUMS differs from local SHA256SUMS"
     fi
@@ -2021,26 +2138,16 @@ verify_public_release() {
       fi
     fi
 
-    if [[ "$attempt_ok" -eq 1 ]]; then
-      if ! curl_https_get "${dl_base}/${TARBALL_NAME}" "$pub_dir/${TARBALL_NAME}" 300 0 >/dev/null; then
-        attempt_ok=0; last_reason="download failed: ${dl_base}/${TARBALL_NAME}"
-      elif [[ -n "$expected_tb" ]] && ! cmp -s "$expected_tb" "$pub_dir/${TARBALL_NAME}"; then
-        attempt_ok=0; last_reason="downloaded tarball differs from local tarball"
-      elif ! (cd -- "$pub_dir" && sha256sum -c --strict SHA256SUMS >/dev/null); then
-        attempt_ok=0; last_reason="downloaded release assets failed sha256sum -c --strict SHA256SUMS"
-      fi
-    fi
-
     # 2. Tag-pinned hero screenshot
     if [[ "$attempt_ok" -eq 1 ]]; then
       if ! curl_https_get "$hero_url" "$pub_dir/omatainer-main.png" 60 0 >/dev/null; then
         attempt_ok=0; last_reason="download failed: ${hero_url}"
-      elif [[ -f "$expected_hero" ]] && ! cmp -s "$expected_hero" "$pub_dir/omatainer-main.png"; then
+      elif ! cmp -s "$expected_hero" "$pub_dir/omatainer-main.png"; then
         attempt_ok=0; last_reason="downloaded hero screenshot differs from local file"
       fi
     fi
 
-    # 3. Stable vs prerelease /releases/latest verification
+    # 3. Stable vs prerelease /releases/latest verification (exact un-headered user CDN path)
     if [[ "$attempt_ok" -eq 1 ]]; then
       if [[ "$is_prerelease" -eq 0 ]]; then
         local latest_api=""
@@ -2055,7 +2162,7 @@ sys.exit(0 if d.get("tag_name") == sys.argv[2] and d.get("name") == sys.argv[3] 
 
         if [[ "$attempt_ok" -eq 1 ]]; then
           local latest_eff=""
-          latest_eff="$(curl_https_get "https://github.com/${REPO_SLUG}/releases/latest" "$pub_dir/latest.html" 60 0 || true)"
+          latest_eff="$(curl_https_head_effective "https://github.com/${REPO_SLUG}/releases/latest" || true)"
           if [[ "${latest_eff%%[?#]*}" != "https://github.com/${REPO_SLUG}/releases/tag/${TAG}" ]]; then
             attempt_ok=0; last_reason="releases/latest resolved to '${latest_eff}', expected .../releases/tag/${TAG}"
           fi
@@ -2078,10 +2185,23 @@ sys.exit(0 if d.get("tag_name") == sys.argv[2] and d.get("name") == sys.argv[3] 
         fi
       else
         local pre_eff=""
-        pre_eff="$(curl_https_get "https://github.com/${REPO_SLUG}/releases/latest" "$pub_dir/latest.html" 60 0 || true)"
-        if [[ "${pre_eff%%[?#]*}" == "https://github.com/${REPO_SLUG}/releases/tag/${TAG}" ]]; then
+        pre_eff="$(curl_https_head_effective "https://github.com/${REPO_SLUG}/releases/latest" || true)"
+        if [[ -z "$pre_eff" ]]; then
+          attempt_ok=0; last_reason="failed to probe /releases/latest for prerelease check"
+        elif [[ "${pre_eff%%[?#]*}" == "https://github.com/${REPO_SLUG}/releases/tag/${TAG}" ]]; then
           attempt_ok=0; last_reason="prerelease ${TAG} unexpectedly became /releases/latest"
         fi
+      fi
+    fi
+
+    # 4. Download full release tarball only after all fast metadata/CDN checks pass
+    if [[ "$attempt_ok" -eq 1 ]]; then
+      if ! curl_https_get "${dl_base}/${TARBALL_NAME}" "$pub_dir/${TARBALL_NAME}" 300 0 >/dev/null; then
+        attempt_ok=0; last_reason="download failed: ${dl_base}/${TARBALL_NAME}"
+      elif [[ -n "$expected_tb" ]] && ! cmp -s "$expected_tb" "$pub_dir/${TARBALL_NAME}"; then
+        attempt_ok=0; last_reason="downloaded tarball differs from local tarball"
+      elif ! (cd -- "$pub_dir" && sha256sum -c --strict SHA256SUMS >/dev/null); then
+        attempt_ok=0; last_reason="downloaded release assets failed sha256sum -c --strict SHA256SUMS"
       fi
     fi
 
@@ -2092,32 +2212,49 @@ sys.exit(0 if d.get("tag_name") == sys.argv[2] and d.get("name") == sys.argv[3] 
 
     warn "public verification attempt ${attempt}/12 pending (${last_reason}); retrying in 5s"
     attempt=$((attempt + 1))
-    [[ "$attempt" -le 12 ]] && sleep 5
+    if [[ "$attempt" -le 12 ]]; then
+      sleep 5
+    fi
   done
 
   if [[ "$ok" -ne 1 ]]; then
     die "public release verification failed after 12 attempts (${last_reason}); release ${TAG} remains published — re-run with --verify-published once CDN propagates"
   fi
 
-  # Verify zero GitHub Actions runs exist for this tag
-  local tag_runs=""
-  tag_runs="$(run_unlocked gh api "repos/${REPO_SLUG}/actions/runs?branch=${TAG}&per_page=10" 2>/dev/null | python3 -I -B -c '
+  # Verify zero GitHub Actions runs exist for this tag (and head commit when known), fail-closed
+  local tag_runs_json="" tag_runs=""
+  tag_runs_json="$(run_unlocked gh api "repos/${REPO_SLUG}/actions/runs?branch=${TAG}&per_page=10")" \
+    || die "failed to query GitHub Actions runs for tag ${TAG}"
+  tag_runs="$(python3 -I -B -c '
 import json, sys
 tag = sys.argv[1]
-data = json.load(sys.stdin)
+data = json.loads(sys.argv[2])
 runs = [str(r.get("id")) for r in data.get("workflow_runs", []) if r.get("head_branch") == tag]
 print(" ".join(runs))
-' "$TAG" || true)"
+' "$TAG" "$tag_runs_json")" || die "failed to parse GitHub Actions runs JSON for tag ${TAG}"
   if [[ -n "$tag_runs" ]]; then
     die "unexpected GitHub Actions runs detected for tag ${TAG}: ${tag_runs}"
   fi
+  if [[ -n "$EXPECTED_COMMIT_SHA" ]]; then
+    local sha_runs_json="" sha_runs=""
+    sha_runs_json="$(run_unlocked gh api "repos/${REPO_SLUG}/actions/runs?head_sha=${EXPECTED_COMMIT_SHA}&per_page=20")" \
+      || die "failed to query GitHub Actions runs for commit ${EXPECTED_COMMIT_SHA}"
+    sha_runs="$(python3 -I -B -c '
+import json, sys
+sha = sys.argv[1]
+data = json.loads(sys.argv[2])
+runs = [str(r.get("id")) for r in data.get("workflow_runs", []) if r.get("head_sha") == sha]
+print(" ".join(runs))
+' "$EXPECTED_COMMIT_SHA" "$sha_runs_json")" || die "failed to parse GitHub Actions runs JSON for commit ${EXPECTED_COMMIT_SHA}"
+    if [[ -n "$sha_runs" ]]; then
+      die "unexpected GitHub Actions runs detected for commit ${EXPECTED_COMMIT_SHA}: ${sha_runs}"
+    fi
+  fi
 
-  # Live sandboxed E2E install using the publicly downloaded install.sh
+  # Live sandboxed E2E install using the publicly downloaded install.sh (with bounded retry for edge consistency)
   info "running live sandboxed E2E install from downloaded public install.sh"
   local live_bin="$pub_dir/curl-stripped-bin"
-  local live_home="$pub_dir/live-home"
-  local live_tmp="$pub_dir/live-tmp"
-  mkdir -p -- "$live_bin" "$live_home" "$live_tmp"
+  mkdir -p -- "$live_bin"
   make_allowlist_bin_dir "$live_bin" \
     bash sh uname dirname basename pwd id getent grep awk sed tr cut head tail wc cat \
     mktemp mkdir cp chmod mv rm rmdir stat readlink find tar gzip sha256sum cmp curl sleep
@@ -2130,21 +2267,39 @@ print(" ".join(runs))
     live_args=(--version "$TAG" --bin-only)
   fi
 
-  run_unlocked env -u OMATAINER_VERSION HOME="$live_home" XDG_CONFIG_HOME="$live_home/.config" XDG_DATA_HOME="$live_home/.local/share" \
-    HYPRLAND_INSTANCE_SIGNATURE="" TMPDIR="$live_tmp" PATH="$live_bin" \
-    bash "$live_script" --dry-run >/dev/null
-  [[ -z "$(ls -A "$live_home" 2>/dev/null || true)" ]] || die "public install.sh --dry-run mutated live sandbox HOME"
-  assert_sandbox_clean "$live_home" "$live_tmp"
+  local live_ok=0 live_attempt=1
+  while [[ "$live_attempt" -le 3 ]]; do
+    local live_home="$pub_dir/live-home-${live_attempt}"
+    local live_tmp="$pub_dir/live-tmp-${live_attempt}"
+    rm -rf -- "$live_home" "$live_tmp"
+    mkdir -p -- "$live_home" "$live_tmp"
 
-  run_unlocked env -u OMATAINER_VERSION HOME="$live_home" XDG_CONFIG_HOME="$live_home/.config" XDG_DATA_HOME="$live_home/.local/share" \
-    HYPRLAND_INSTANCE_SIGNATURE="" TMPDIR="$live_tmp" PATH="$live_bin" \
-    bash "$live_script" "${live_args[@]}" >/dev/null
-  [[ "$("$live_home/.local/bin/omatainer" --version)" == "omatainer ${VERSION}" ]] \
-    || die "live public install binary version mismatch"
-  "$live_home/.local/bin/omatainer" --help >/dev/null
-  assert_sandbox_clean "$live_home" "$live_tmp"
+    if run_unlocked env -u OMATAINER_VERSION HOME="$live_home" XDG_CONFIG_HOME="$live_home/.config" XDG_DATA_HOME="$live_home/.local/share" \
+      HYPRLAND_INSTANCE_SIGNATURE="" TMPDIR="$live_tmp" PATH="$live_bin" \
+      bash "$live_script" "${live_args[@]}" --dry-run >/dev/null \
+      && [[ -z "$(ls -A "$live_home" 2>/dev/null || true)" ]] \
+      && [[ -z "$(ls -A "$live_tmp" 2>/dev/null || true)" ]] \
+      && run_unlocked env -u OMATAINER_VERSION HOME="$live_home" XDG_CONFIG_HOME="$live_home/.config" XDG_DATA_HOME="$live_home/.local/share" \
+      HYPRLAND_INSTANCE_SIGNATURE="" TMPDIR="$live_tmp" PATH="$live_bin" \
+      bash "$live_script" "${live_args[@]}" >/dev/null \
+      && [[ "$("$live_home/.local/bin/omatainer" --version)" == "omatainer ${VERSION}" ]] \
+      && "$live_home/.local/bin/omatainer" --help >/dev/null; then
+      assert_sandbox_clean "$live_home" "$live_tmp"
+      live_ok=1
+      break
+    fi
 
+    warn "live public install.sh E2E attempt ${live_attempt}/3 failed; retrying in 5s"
+    live_attempt=$((live_attempt + 1))
+    if [[ "$live_attempt" -le 3 ]]; then
+      sleep 5
+    fi
+  done
+  [[ "$live_ok" -eq 1 ]] || die "live public install.sh sandboxed E2E failed after 3 attempts"
+
+  cp -P -- "$pub_dir/SHA256SUMS" "$RUN_TMP/verified-public-SHA256SUMS"
   PUBLIC_VERIFY_STATUS="pass"
+  log_line "PUBLIC_VERIFY: pass tag=${TAG} url=https://github.com/${REPO_SLUG}/releases/tag/${TAG}"
   if [[ "$DO_PUBLISH" -eq 1 ]]; then
     write_manifest_json "1"
   fi
@@ -2160,8 +2315,18 @@ print_final_summary() {
     else
       echo "    Installer URL: https://github.com/${REPO_SLUG}/releases/download/${TAG}/install.sh"
     fi
+    echo "    Log file:      ${LOG_FILE}"
+    if [[ -f "$RUN_TMP/verified-public-SHA256SUMS" ]]; then
+      echo "    SHA256SUMS:"
+      sed 's/^/      /' "$RUN_TMP/verified-public-SHA256SUMS"
+      log_line "VERIFIED_SHA256SUMS: $(tr '\n' '; ' < "$RUN_TMP/verified-public-SHA256SUMS")"
+    fi
     return 0
   fi
+
+  local sums_flat=""
+  sums_flat="$(tr '\n' '; ' < "$OUT_DIR/SHA256SUMS")"
+  log_line "SUMMARY: commit=${EXPECTED_COMMIT_SHA} tag=${TAG} tag_obj=${TAG_OBJECT_SHA:-none} url=${RELEASE_URL:-none} sums=${sums_flat}"
 
   if [[ "$DO_PUBLISH" -eq 1 ]]; then
     info "published GitHub Release ${TAG} (PASS)"

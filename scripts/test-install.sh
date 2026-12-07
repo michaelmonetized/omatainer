@@ -1410,29 +1410,32 @@ test_release_local_cli_and_guards() {
     assert_no_ansi_file "$e_f" "release-local.sh stderr ($spec)"
   done
 
-  # 4. Path safety: symlinks, /, $ROOT, /tmp tmpfs cache-dir
+  # 4. Path safety: symlinks, /, ///, //root, //tmp, $ROOT, nested overlap
   mkdir -p "$ROOT/target"
   DISK_WORK="$(mktemp -d "$ROOT/target/.test-release-local.XXXXXX")"
   mkdir -p "$DISK_WORK/real_dir" "$DISK_WORK/ok_cache" "$DISK_WORK/ok_out"
   ln -s "$DISK_WORK/real_dir" "$DISK_WORK/sym_out"
   ln -s "$DISK_WORK/real_dir" "$DISK_WORK/sym_cache"
 
-  local path_case
-  for path_case in \
-    "--out-dir $DISK_WORK/sym_out --cache-dir $DISK_WORK/ok_cache" \
-    "--cache-dir $DISK_WORK/sym_cache --out-dir $DISK_WORK/ok_out" \
-    "--out-dir / --cache-dir $DISK_WORK/ok_cache" \
-    "--out-dir $ROOT --cache-dir $DISK_WORK/ok_cache" \
-    "--cache-dir /tmp/omatainer-bad-cache --out-dir $DISK_WORK/ok_out" \
-    "--cache-dir $DISK_WORK/ok_cache --out-dir $DISK_WORK/ok_cache"; do
-    local -a pargv=()
-    read -r -a pargv <<< "$path_case"
-    if bash "$rel_script" "${pargv[@]}" >"$o_f" 2>"$e_f"; then
-      fail "release-local.sh should reject unsafe paths: $path_case"
+  assert_rel_rejects() {
+    if bash "$rel_script" "$@" >"$o_f" 2>"$e_f"; then
+      fail "release-local.sh should reject unsafe paths: $*"
     fi
-    [[ ! -s "$o_f" ]] || fail "release-local.sh wrote stdout on unsafe path ($path_case)"
-    grep -Fq "error:" "$e_f" || fail "release-local.sh missing error on unsafe path ($path_case)"
-  done
+    [[ ! -s "$o_f" ]] || fail "release-local.sh wrote stdout on unsafe path ($*)"
+    grep -Fq "error:" "$e_f" || fail "release-local.sh missing error on unsafe path ($*)"
+  }
+
+  assert_rel_rejects --out-dir "$DISK_WORK/sym_out" --cache-dir "$DISK_WORK/ok_cache"
+  assert_rel_rejects --cache-dir "$DISK_WORK/sym_cache" --out-dir "$DISK_WORK/ok_out"
+  assert_rel_rejects --out-dir "/" --cache-dir "$DISK_WORK/ok_cache"
+  assert_rel_rejects --out-dir "///" --cache-dir "$DISK_WORK/ok_cache"
+  assert_rel_rejects --out-dir "$ROOT" --cache-dir "$DISK_WORK/ok_cache"
+  assert_rel_rejects --out-dir "//${ROOT#/}" --cache-dir "$DISK_WORK/ok_cache"
+  assert_rel_rejects --cache-dir "/tmp/omatainer-bad-cache" --out-dir "$DISK_WORK/ok_out"
+  assert_rel_rejects --cache-dir "//tmp/omatainer-bad-cache" --out-dir "$DISK_WORK/ok_out"
+  assert_rel_rejects --cache-dir "$DISK_WORK/ok_cache" --out-dir "$DISK_WORK/ok_cache"
+  assert_rel_rejects --cache-dir "$DISK_WORK/ok_cache" --out-dir "$DISK_WORK/ok_cache/nested"
+  assert_rel_rejects --cache-dir "$DISK_WORK/ok_out/nested" --out-dir "$DISK_WORK/ok_out"
 
   # 5. Runtime auto-detection: podman unavailable -> fallback to docker; neither -> clean error
   local rt_bin="$DISK_WORK/rt_bin"
@@ -1545,13 +1548,21 @@ if [[ "\${1:-}" == "release" && "\${2:-}" == "view" ]]; then
   exit 1
 fi
 if [[ "\${1:-}" == "api" ]]; then
+  if [[ "\$*" == *"/git/ref/tags/"* ]]; then
+    echo "\${STUB_REF_TAG_JSON:-}"
+    exit "\${STUB_REF_TAG_RC:-0}"
+  fi
+  if [[ "\$*" == *"/git/tags/"* ]]; then
+    echo "\${STUB_GIT_TAG_JSON:-}"
+    exit "\${STUB_GIT_TAG_RC:-0}"
+  fi
   if [[ "\$*" == *"/actions/workflows/release.yml/runs"* ]]; then
     echo '{"workflow_runs":[]}'
-    exit 0
+    exit "\${STUB_WF_RUNS_RC:-0}"
   fi
   if [[ "\$*" == *"/actions/workflows/release.yml"* ]]; then
     echo "\${STUB_WF_STATE:-disabled_manually}"
-    exit 0
+    exit "\${STUB_WF_STATE_RC:-0}"
   fi
   if [[ "\$*" == *"-X DELETE"* ]]; then
     exit 0
@@ -1572,6 +1583,8 @@ EOF
   local err_f="$work/err.txt"
   local cache_d="$work/cache"
   local out_d="$work/out"
+  local repo_tag=""
+  repo_tag="v$(python3 -I -B -c 'import pathlib, tomllib, sys; print(tomllib.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))["package"]["version"])' "$repo/Cargo.toml")"
 
   # a) Dirty tree refused
   printf 'dirty\n' > "$repo/untracked.txt"
@@ -1595,34 +1608,68 @@ EOF
   fi
   git -C "$repo" checkout main >/dev/null 2>&1
 
-  # c) Active workflow refused
+  # c) Active workflow, unknown state, and failed API query all refused fail-closed
   : > "$gh_log"
   if STUB_WF_STATE="active" PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
     fail "--publish should refuse active release.yml workflow"
   fi
   grep -Fq "release.yml is still active" "$err_f" || fail "active workflow error mismatch: $(cat "$err_f")"
 
-  # d) Existing published release refused
-  if STUB_RELEASES_JSON='[[{"id":42,"tag_name":"v0.1.2","draft":false}]]' \
+  if STUB_WF_STATE="unknown" PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should fail closed on unknown workflow state"
+  fi
+  grep -Fq "unexpected state 'unknown'" "$err_f" || fail "unknown workflow state error mismatch: $(cat "$err_f")"
+
+  if STUB_WF_STATE_RC=1 PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should fail closed when workflow state API fails"
+  fi
+  grep -Fq "failed to query .github/workflows/release.yml state" "$err_f" || fail "failed workflow API error mismatch: $(cat "$err_f")"
+
+  if STUB_WF_RUNS_RC=1 PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should fail closed when workflow runs API fails"
+  fi
+  grep -Fq "failed to query GitHub Actions runs" "$err_f" || fail "failed workflow runs API error mismatch: $(cat "$err_f")"
+
+  # d) Existing published release refused (zero mutating DELETE/PATCH calls)
+  : > "$gh_log"
+  if STUB_RELEASES_JSON="[ [{\"id\":42,\"tag_name\":\"${repo_tag}\",\"draft\":false}] ]" \
     PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
     fail "--publish should refuse existing published release"
   fi
   grep -Fq "already exists" "$err_f" || fail "existing published release error mismatch: $(cat "$err_f")"
+  ! grep -Eq -- '-X (DELETE|PATCH)' "$gh_log" || fail "refusing existing published release made mutating gh call: $(cat "$gh_log")"
 
-  # e) Existing draft release refused
-  if STUB_RELEASES_JSON='[[{"id":43,"tag_name":"v0.1.2","draft":true}]]' \
+  # e) Existing draft release refused (zero mutating DELETE/PATCH calls)
+  : > "$gh_log"
+  if STUB_RELEASES_JSON="[ [{\"id\":43,\"tag_name\":\"${repo_tag}\",\"draft\":true}] ]" \
     PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
     fail "--publish should refuse existing draft release"
   fi
   grep -Fq "already exists" "$err_f" || fail "existing draft release error mismatch: $(cat "$err_f")"
+  ! grep -Eq -- '-X (DELETE|PATCH)' "$gh_log" || fail "refusing existing draft release made mutating gh call: $(cat "$gh_log")"
 
-  # f) Existing lightweight tag refused
-  git -C "$repo" tag v0.1.2 HEAD
+  # f) Existing lightweight tag AND mismatched-commit annotated tag refused
+  git -C "$repo" tag "$repo_tag" HEAD
   if PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
     fail "--publish should refuse lightweight tag"
   fi
   grep -Fq "not an annotated tag" "$err_f" || fail "lightweight tag error mismatch: $(cat "$err_f")"
-  git -C "$repo" tag -d v0.1.2 >/dev/null 2>&1
+  git -C "$repo" tag -d "$repo_tag" >/dev/null 2>&1
+
+  printf '\n' >> "$repo/README.md"
+  git -C "$repo" add README.md
+  GIT_AUTHOR_NAME="Michael C. Hurley" GIT_AUTHOR_EMAIL="michaelmonetized@gmail.com" \
+    GIT_COMMITTER_NAME="Michael C. Hurley" GIT_COMMITTER_EMAIL="michaelmonetized@gmail.com" \
+    git -C "$repo" commit -m "second commit for tag mismatch test" >/dev/null 2>&1
+  GIT_AUTHOR_NAME="Michael C. Hurley" GIT_AUTHOR_EMAIL="michaelmonetized@gmail.com" \
+    GIT_COMMITTER_NAME="Michael C. Hurley" GIT_COMMITTER_EMAIL="michaelmonetized@gmail.com" \
+    git -C "$repo" tag -a "$repo_tag" -m "omatainer ${repo_tag}" HEAD~1
+  if PATH="$stub_bin:$PATH" bash "$repo/scripts/release-local.sh" --publish --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>"$err_f"; then
+    fail "--publish should refuse annotated tag pointing to a non-HEAD commit"
+  fi
+  grep -Fq "points to" "$err_f" || fail "mismatched annotated tag error mismatch: $(cat "$err_f")"
+  git -C "$repo" tag -d "$repo_tag" >/dev/null 2>&1
+  git -C "$repo" reset --hard origin/main >/dev/null 2>&1
 
   # g) Wrong author commit refused
   printf '\n' >> "$repo/README.md"
@@ -1645,33 +1692,29 @@ EOF
   [[ ! -s "$gh_log" ]] || fail "default build-only mode unexpectedly called gh: $(cat "$gh_log")"
   [[ -z "$(git -C "$repo" tag -l)" ]] || fail "default build-only mode created a git tag"
 
-  # i) Test real cleanup() draft-deletion trap directly against stub gh:
-  #    1) Unpublished draft (CREATED_DRAFT_ID=99, draft=true) -> deletes ID 99 only, preserves tag
-  #    2) Post-publish failure (PUBLISHED=1) -> zero DELETE calls
-  #    3) Orphan draft sweep (DRAFT_CREATE_STARTED=1, CREATED_DRAFT_ID="") -> deletes only matching draft ID
-  local cleanup_fn="$work/cleanup_harness.sh"
-  python3 -I -B - "$ROOT/scripts/release-local.sh" "$cleanup_fn" <<'PY'
+  # i) Test real cleanup() draft-deletion trap AND verify_tag_pinned() directly against stub gh:
+  local helper_fn="$work/helper_harness.sh"
+  python3 -I -B - "$ROOT/scripts/release-local.sh" "$helper_fn" <<'PY'
 import pathlib, re, sys
 src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
-m_run = re.search(r"^run_unlocked\(\) \{.*?^\}", src, re.M | re.S)
-m_log = re.search(r"^log_line\(\) \{.*?^\}", src, re.M | re.S)
-m_cln = re.search(r"^cleanup\(\) \{.*?^\}", src, re.M | re.S)
-assert m_run and m_log and m_cln, "failed to extract cleanup() from release-local.sh"
+parts = []
+for fn in ("log_line", "die", "run_unlocked", "cleanup", "verify_tag_pinned"):
+    m = re.search(rf"^{fn}\(\) \{{.*?^\}}", src, re.M | re.S)
+    assert m, f"failed to extract {fn}() from release-local.sh"
+    parts.append(m.group(0))
 pathlib.Path(sys.argv[2]).write_text(
-    "#!/usr/bin/env bash\nset -euo pipefail\n"
-    + m_log.group(0) + "\n"
-    + m_run.group(0) + "\n"
-    + m_cln.group(0) + "\n",
+    "#!/usr/bin/env bash\nset -euo pipefail\n" + "\n".join(parts) + "\n",
     encoding="utf-8",
 )
 PY
 
+  # i.1) Unpublished draft (CREATED_DRAFT_ID=99, live draft=true) -> deletes ID 99 only, preserves tag
   : > "$gh_log"
   local cln_err="$work/cln_err.txt"
   PATH="$stub_bin:$PATH" bash -c '
     source "$1"
     REPO_SLUG="michaelmonetized/omatainer"
-    TAG="v0.1.2"
+    TAG="$2"
     LOG_FILE=""
     CONTAINER_NAME=""
     RUNTIME=""
@@ -1683,15 +1726,36 @@ PY
     CREATED_DRAFT_ID="99"
     PUBLISHED=0
     cleanup
-  ' _ "$cleanup_fn" 2>"$cln_err"
+  ' _ "$helper_fn" "$repo_tag" 2>"$cln_err"
   grep -Fq -- "-X DELETE repos/michaelmonetized/omatainer/releases/99" "$gh_log" || fail "cleanup trap did not delete unpublished draft 99"
-  grep -Fq "git tag v0.1.2 intentionally preserved" "$cln_err" || fail "cleanup trap missing tag-preserved stderr notice"
+  grep -Fq "git tag ${repo_tag} intentionally preserved" "$cln_err" || fail "cleanup trap missing tag-preserved stderr notice"
 
+  # i.2) Crash-after-PATCH safety: PUBLISHED=0 locally, but live API reports draft=false -> ZERO DELETE calls
+  : > "$gh_log"
+  STUB_REL99_DRAFT="false" PATH="$stub_bin:$PATH" bash -c '
+    source "$1"
+    REPO_SLUG="michaelmonetized/omatainer"
+    TAG="$2"
+    LOG_FILE=""
+    CONTAINER_NAME=""
+    RUNTIME=""
+    LOCK_HELD=0
+    RUN_TMP=""
+    STAGING_TEMPS=()
+    CLEANUP_DONE=0
+    DRAFT_CREATE_STARTED=1
+    CREATED_DRAFT_ID="99"
+    PUBLISHED=0
+    cleanup
+  ' _ "$helper_fn" "$repo_tag" 2>"$cln_err"
+  ! grep -Fq -- "-X DELETE" "$gh_log" || fail "cleanup trap deleted an already-published release (live draft=false): $(cat "$gh_log")"
+
+  # i.3) Post-publish failure (PUBLISHED=1) -> ZERO gh calls
   : > "$gh_log"
   PATH="$stub_bin:$PATH" bash -c '
     source "$1"
     REPO_SLUG="michaelmonetized/omatainer"
-    TAG="v0.1.2"
+    TAG="$2"
     LOG_FILE=""
     CONTAINER_NAME=""
     RUNTIME=""
@@ -1703,15 +1767,16 @@ PY
     CREATED_DRAFT_ID="99"
     PUBLISHED=1
     cleanup
-  ' _ "$cleanup_fn" 2>"$cln_err"
+  ' _ "$helper_fn" "$repo_tag" 2>"$cln_err"
   [[ ! -s "$gh_log" ]] || fail "cleanup trap touched GitHub when PUBLISHED=1: $(cat "$gh_log")"
 
+  # i.4) Orphan draft sweep (independent tag_name & draft predicates): deletes ONLY id 101
   : > "$gh_log"
-  STUB_RELEASES_JSON='[[{"id":101,"tag_name":"v0.1.2","draft":true},{"id":102,"tag_name":"v0.1.1","draft":false}]]' \
+  STUB_RELEASES_JSON="[ [{\"id\":101,\"tag_name\":\"${repo_tag}\",\"draft\":true},{\"id\":102,\"tag_name\":\"v0.1.1\",\"draft\":false},{\"id\":103,\"tag_name\":\"${repo_tag}\",\"draft\":false},{\"id\":104,\"tag_name\":\"v9.9.9\",\"draft\":true}] ]" \
     PATH="$stub_bin:$PATH" bash -c '
       source "$1"
       REPO_SLUG="michaelmonetized/omatainer"
-      TAG="v0.1.2"
+      TAG="$2"
       LOG_FILE=""
       CONTAINER_NAME=""
       RUNTIME=""
@@ -1723,11 +1788,44 @@ PY
       CREATED_DRAFT_ID=""
       PUBLISHED=0
       cleanup
-    ' _ "$cleanup_fn" 2>"$cln_err"
+    ' _ "$helper_fn" "$repo_tag" 2>"$cln_err"
   grep -Fq -- "-X DELETE repos/michaelmonetized/omatainer/releases/101" "$gh_log" || fail "orphan sweep did not delete draft 101"
   ! grep -Fq -- "releases/102" "$gh_log" || fail "orphan sweep touched published release 102"
+  ! grep -Fq -- "releases/103" "$gh_log" || fail "orphan sweep touched same-tag published release 103"
+  ! grep -Fq -- "releases/104" "$gh_log" || fail "orphan sweep touched other-tag draft release 104"
 
-  pass "release-local.sh offline --publish guards, default isolation, and draft-only cleanup trap"
+  # i.5) verify_tag_pinned() 1-hop annotated tag dereference (matching commit passes, mismatched commit fails)
+  local good_sha="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  local bad_sha="bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  local tag_obj_sha="cccccccccccccccccccccccccccccccccccccccc"
+  STUB_REF_TAG_JSON="{\"ref\":\"refs/tags/${repo_tag}\",\"object\":{\"type\":\"tag\",\"sha\":\"${tag_obj_sha}\"}}" \
+    STUB_GIT_TAG_JSON="{\"object\":{\"type\":\"commit\",\"sha\":\"${good_sha}\"}}" \
+    PATH="$stub_bin:$PATH" bash -c '
+      source "$1"
+      REPO_SLUG="michaelmonetized/omatainer"
+      TAG="$2"
+      EXPECTED_COMMIT_SHA="$3"
+      LOG_FILE=""
+      LOCK_HELD=0
+      verify_tag_pinned
+    ' _ "$helper_fn" "$repo_tag" "$good_sha" || fail "verify_tag_pinned() failed on valid 1-hop annotated tag"
+
+  if STUB_REF_TAG_JSON="{\"ref\":\"refs/tags/${repo_tag}\",\"object\":{\"type\":\"tag\",\"sha\":\"${tag_obj_sha}\"}}" \
+    STUB_GIT_TAG_JSON="{\"object\":{\"type\":\"commit\",\"sha\":\"${bad_sha}\"}}" \
+    PATH="$stub_bin:$PATH" bash -c '
+      source "$1"
+      REPO_SLUG="michaelmonetized/omatainer"
+      TAG="$2"
+      EXPECTED_COMMIT_SHA="$3"
+      LOG_FILE=""
+      LOCK_HELD=0
+      verify_tag_pinned
+    ' _ "$helper_fn" "$repo_tag" "$good_sha" >/dev/null 2>"$cln_err"; then
+    fail "verify_tag_pinned() should reject mismatched dereferenced commit SHA"
+  fi
+  grep -Fq "resolves to commit ${bad_sha}" "$cln_err" || fail "verify_tag_pinned() mismatch error unclear: $(cat "$cln_err")"
+
+  pass "release-local.sh offline --publish guards, verify_tag_pinned(), default isolation, and draft-only cleanup trap"
 }
 
 test_check_release_integrity_negative_fixtures() {

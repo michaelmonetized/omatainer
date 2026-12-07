@@ -223,9 +223,12 @@ cmp -s dist/install.sh "$tmp/install.sh"
 
 BASE="https://github.com/michaelmonetized/omatainer/releases/download/${TAG}"
 curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE}/SHA256SUMS" -o "$tmp/SHA256SUMS"
+cmp -s dist/SHA256SUMS "$tmp/SHA256SUMS"
 curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL "${BASE}/omatainer-${TAG}-${TARGET}.tar.gz" \
   -o "$tmp/omatainer-${TAG}-${TARGET}.tar.gz"
 (cd "$tmp" && sha256sum -c --strict SHA256SUMS)
+curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSLI \
+  "https://raw.githubusercontent.com/michaelmonetized/omatainer/${TAG}/docs/screenshots/omatainer-main.png" >/dev/null
 rm -rf "$tmp"
 ```
 
