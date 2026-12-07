@@ -1439,7 +1439,7 @@ test_release_local_cli_and_guards() {
 
   # 5. Runtime auto-detection: podman unavailable -> fallback to docker; neither -> clean error
   local rt_bin="$DISK_WORK/rt_bin"
-  make_allowlist_bin "$rt_bin" bash sh uname dirname basename pwd id getent grep awk sed tr cut head tail wc mktemp mkdir cp chmod mv rm rmdir stat readlink find tar gzip sha256sum cmp git python3 curl flock file readelf ldd ldconfig df date
+  make_allowlist_bin "$rt_bin" bash sh uname dirname basename pwd id getent grep awk sed tr cut head tail wc cat mktemp mkdir cp chmod mv rm rmdir stat readlink find tar gzip sha256sum cmp git python3 curl flock file readelf ldd ldconfig df date
   local fake_sysroot="$DISK_WORK/fake_sysroot"
   mkdir -p "$fake_sysroot/bin"
   cat > "$fake_sysroot/bin/rustc" <<EOF
@@ -1686,7 +1686,7 @@ EOF
   # h) Default non-publish mode makes ZERO gh calls and creates zero tags
   : > "$gh_log"
   local no_rt_bin="$work/no_rt_bin"
-  make_allowlist_bin "$no_rt_bin" bash sh uname dirname basename pwd id getent grep awk sed tr cut head tail wc mktemp mkdir cp chmod mv rm rmdir stat readlink find tar gzip sha256sum cmp git python3 curl flock file readelf ldd ldconfig df date rustc cargo
+  make_allowlist_bin "$no_rt_bin" bash sh uname dirname basename pwd id getent grep awk sed tr cut head tail wc cat mktemp mkdir cp chmod mv rm rmdir stat readlink find tar gzip sha256sum cmp git python3 curl flock file readelf ldd ldconfig df date rustc cargo
   ln -sf "$stub_bin/gh" "$no_rt_bin/gh"
   PATH="$no_rt_bin" bash "$repo/scripts/release-local.sh" --cache-dir "$cache_d" --out-dir "$out_d" >/dev/null 2>&1 || true
   [[ ! -s "$gh_log" ]] || fail "default build-only mode unexpectedly called gh: $(cat "$gh_log")"
