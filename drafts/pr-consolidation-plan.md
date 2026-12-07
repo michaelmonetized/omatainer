@@ -63,7 +63,7 @@ There are `152` `stack/*` + `1` `fix/human-ui` = `153` spine branches vs `151` s
 
 ### 1. The 12 Conflicting Files Against `origin/main` (Identical for `#505` and `#516`)
 
-Verified via `git merge-tree --write-tree`: both `#505 (stack/issue-133-linux-backends)` and `#516 (fix/human-ui)` conflict with `origin/main` on the exact same 12 files (while `.gitignore` auto-merges cleanly and all additive `v0.1.1`/`v0.1.2` files — `.github/workflows/release.yml`, `install.sh`, `scripts/patch-omarchy-configs.py`, `scripts/package-release.sh`, `scripts/render-release-notes.py`, `scripts/generate-third-party-licenses.py`, `scripts/check-release-integrity.py`, `scripts/test-install.sh`, `CHANGELOG.md`, `docs/screenshots/*`, `drafts/*` — merge without conflict):
+Verified via `git merge-tree --write-tree`: both `#505 (stack/issue-133-linux-backends)` and `#516 (fix/human-ui)` conflict with `origin/main` on the exact same 12 files (while `.gitignore` auto-merges cleanly and all additive `v0.1.1`/`v0.1.2` files — `.github/workflows/release.yml`, `install.sh`, `scripts/patch-omarchy-configs.py`, `scripts/package-release.sh`, `scripts/render-release-notes.py`, `scripts/generate-third-party-licenses.py`, `scripts/check-release-integrity.py`, `scripts/release-local.sh`, `scripts/test-install.sh`, `docs/RELEASING.md`, `CHANGELOG.md`, `docs/screenshots/*`, `drafts/*` — merge without conflict):
 
 | File(s) | Recommended Resolution Policy on `release/v0.2.0` |
 | --- | --- |
@@ -81,7 +81,7 @@ Verified via `git merge-tree --write-tree`: both `#505 (stack/issue-133-linux-ba
 3. **Competing installers & release packagers on `#505` / `#516`:** Both `#505` and `#516` replaced `scripts/install-omarchy.sh` with a 5-line wrapper around `scripts/install-transaction.py` + `scripts/install-executable.py` (and `#516` also adds `scripts/license-manifest.py` + `licenses/` + a Node.js 22 `scripts/release-package.mjs`), which conflicts conceptually with `main`'s zero-Rust `install.sh` + `scripts/install-omarchy.sh` (`--bin-only`, `--binary`, `--dry-run`, `--skip-build`) + `scripts/patch-omarchy-configs.py` + `scripts/package-release.sh` + `.github/workflows/release.yml`. Decide on **one** installer contract and **one** packager (recommended: keep `main`'s `.github/workflows/release.yml` + `install.sh` + `scripts/package-release.sh` + `scripts/install-omarchy.sh` `--bin-only`/`--binary` interface, integrating any `licenses/` receipts needed by `#516`, and retire duplicate `release-package.mjs` / competing installer wrappers).
 4. **Silent metadata & CI dependency drift:**
    - `plugin/manifest.json` was not modified by `#516`, so it will stay at `0.1.2` after merging unless explicitly bumped to `0.2.0` (which will otherwise fail `scripts/check-release-integrity.py`, and `plugin_manifest_version_matches_cargo_pkg_version` if ported from `v0.1.1`'s `src/ui.rs`).
-   - `#516` introduces three additional native Linux dependencies beyond `libasound2-dev`: `cpal` feature `realtime-dbus` (`libdbus-1-dev` / `libdbus-1.so.3`), `src/media_location/linux.rs` (`libudev-dev` / `libudev.so.1`), and `vendor/vst3-host` (`libxcb1-dev` / `libxcb.so.1`). Add all three `-dev` packages to `.github/workflows/release.yml` (`test` and the Ubuntu 22.04 `build` container Dockerfile) and add `libdbus-1.so.3`, `libudev.so.1`, and `libxcb.so.1` to the `DT_NEEDED` allowlist.
+   - `#516` introduces three additional native Linux dependencies beyond `libasound2-dev`: `cpal` feature `realtime-dbus` (`libdbus-1-dev` / `libdbus-1.so.3`), `src/media_location/linux.rs` (`libudev-dev` / `libudev.so.1`), and `vendor/vst3-host` (`libxcb1-dev` / `libxcb.so.1`). Add all three `-dev` packages and `DT_NEEDED` allowlist entries (`libdbus-1.so.3`, `libudev.so.1`, `libxcb.so.1`) to `scripts/release-local.sh` (and keep `.github/workflows/release.yml` in sync if maintained as a reference spec).
 
 ### 3. Handling `#529 (craft/routing-depth)` vs `#525 (craft/routing-capture)` (Do NOT Rebase `#529`)
 
@@ -135,7 +135,7 @@ git merge origin/main --no-ff -m "Merge main (v0.1.2 release infra) into release
 # 3. Reconcile scripts/install-omarchy.sh & release packagers (keep install.sh + release.yml)
 # 4. Bump Cargo.toml, Cargo.lock, plugin/manifest.json, CHANGELOG.md to 0.2.0;
 #    add libdbus-1-dev, libudev-dev, libxcb1-dev (and libdbus-1.so.3, libudev.so.1,
-#    libxcb.so.1 in DT_NEEDED allowlist) to .github/workflows/release.yml
+#    libxcb.so.1 in ALLOWED_DT_NEEDED) to scripts/release-local.sh (and release.yml reference)
 ```
 
 Abort/rollback if needed before committing: `git merge --abort` (or remove the worktree cleanly with `git worktree remove ../omatainer-v020`).
@@ -143,7 +143,7 @@ Abort/rollback if needed before committing: `git merge --abort` (or remove the w
 </details>
 
 - [ ] **Verification Gates (all must pass before merging to `main`):**
-  - [ ] `v0.1.1`/`v0.1.2` non-regression audit: `.github/workflows/release.yml`, `install.sh`, `scripts/{install-omarchy.sh,patch-omarchy-configs.py,package-release.sh,render-release-notes.py,generate-third-party-licenses.py,check-release-integrity.py,test-install.sh}`, `docs/screenshots/*`, `CHANGELOG.md`, `README.md` prebuilt quickstart, `--version`/`--help`, and the 20 `v0.1.1` fixes (`#2`, `#26`–`#32`, `#34`, `#36`, `#45`–`#47`, `#66`, `#74`, `#79`, `#90`–`#93`) are intact.
+  - [ ] `v0.1.1`/`v0.1.2` non-regression audit: `.github/workflows/release.yml`, `install.sh`, `scripts/{install-omarchy.sh,patch-omarchy-configs.py,package-release.sh,render-release-notes.py,generate-third-party-licenses.py,check-release-integrity.py,release-local.sh,test-install.sh}`, `docs/RELEASING.md`, `docs/screenshots/*`, `CHANGELOG.md`, `README.md` prebuilt quickstart, `--version`/`--help`, and the 20 `v0.1.1` fixes (`#2`, `#26`–`#32`, `#34`, `#36`, `#45`–`#47`, `#66`, `#74`, `#79`, `#90`–`#93`) are intact.
   - [ ] `python3 -B scripts/check-release-integrity.py --root . --expected-tag v0.2.0` and `python3 -B scripts/render-release-notes.py --self-test && python3 -B scripts/render-release-notes.py --tag v0.2.0 --changelog CHANGELOG.md --drafts-dir drafts >/dev/null` pass.
   - [ ] Full Rust suite `cargo test --locked` passes in CI (including `CONTRACT.md` clauses C1–C7 `engine::tests::contract_*` and all new `v0.2.0` subsystem tests).
   - [ ] `bash scripts/test-install.sh`, `omarchy plugin validate plugin`, and `qmllint plugin/Service.qml plugin/BarWidget.qml` pass.
@@ -153,9 +153,8 @@ Abort/rollback if needed before committing: `git merge --abort` (or remove the w
 ### Phase 3 — Merge to `main` & Cut `v0.2.0`
 
 - [ ] Merge `release/v0.2.0` into `main` using a **true merge commit (NO squash-merge)** so `#516` (`79bfbd6`) (or `#505`) is a true git ancestor of `main`.
-- [ ] Run `gh workflow run release.yml --ref main -f dry_run=true` and confirm green.
-- [ ] Tag and push annotated `v0.2.0`: `git tag -a v0.2.0 -m "omatainer v0.2.0" && git push origin refs/tags/v0.2.0`.
-- [ ] Confirm `.github/workflows/release.yml` turns green and publishes `v0.2.0` with tarball, `install.sh`, and `SHA256SUMS`.
+- [ ] Run `bash scripts/release-local.sh --tag v0.2.0` (following [docs/RELEASING.md](../docs/RELEASING.md)) on a Linux `x86_64` build host and confirm local checks, container ABI build, and sandboxed installer E2E pass.
+- [ ] Run `bash scripts/release-local.sh --tag v0.2.0 --publish` to create annotated tag `v0.2.0`, push atomically, publish the GitHub Release with tarball, `install.sh`, and `SHA256SUMS`, and verify public HTTPS downloads.
 
 ### Phase 4 — Retarget Surviving PRs First, Then Batch-Close Superseded PRs
 
