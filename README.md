@@ -57,13 +57,21 @@ tmp="$(mktemp -d)" && \
 rm -rf "$tmp"
 ```
 
+**Verify the install** (if `~/.local/bin` is not yet in your shell `$PATH`, run `~/.local/bin/omatainer --version`):
+
+```bash
+omatainer --version
+```
+
 **Upgrading from `v0.1.1` (or any earlier install):** Re-run the install command above — it fetches the latest installer, updates `~/.local/bin/omatainer` atomically in place, and preserves existing Omarchy/Hyprland configuration. Restart any open Omatainer window afterward to switch to the new version.
 
 ### 2. Make Sound in 10 Seconds (No Files Needed)
 
-1. Open **Omatainer** from your desktop application menu (or run `omatainer` in a terminal, or press **`SUPER+O`** on Omarchy). The default session loads a 4-track house sketch (*House Kit*, *Bassline*, *Stab*, *Pad*) and preloads built-in drum and harmony stems onto Decks A and B.
-2. Press **`SPACE`** (or click **PLAY** in the top bar) to start the session. Press **`1`** or **`2`** to switch scenes.
-3. Click either platter (or press **`Q`** / **`P`**) to play Decks A and B, drag the crossfader (or press **`[`** / **`]`**), play the 16 sampler pads, or drag and drop `.wav`, `.mp3`, `.flac`, `.ogg`, `.aiff`, `.m4a`, or `.aac` tracks onto either half of the window. Tracks in `~/Music` are indexed automatically in the background.
+1. Open **Omatainer** from your desktop application menu (or run `omatainer` in a terminal, or press **`SUPER+O`** on Omarchy). Confirm the top bar shows `AUDIO <rate>` (if it shows `SILENT`, see [Troubleshooting](#troubleshooting)). The default session loads a 4-track house sketch (*House Kit*, *Bassline*, *Stab*, *Pad*) and preloads built-in drum and harmony stems onto Decks A and B.
+2. Press **`SPACE`** (or click **PLAY** in the top bar) to start Scene 1. Press **`2`** to switch to the *Fill* drum variation on Track 1 (or `Shift+click` Scene 2 to layer it over Scene 1), and press **`1`** to return to the full sketch.
+3. Click either platter (or press **`Q`** / **`P`**) to play Decks A and B, drag the crossfader (or press **`[`** / **`]`**), play the 16 sampler pads, or drag and drop `.wav`, `.mp3`, `.flac`, `.ogg`, `.aiff`/`.aif`, `.m4a`, or `.aac` tracks onto either half of the window. Tracks in `~/Music` (and `~/music`) are indexed automatically in the background.
+
+While Omatainer is open, you can also verify local script/keybind control from a terminal with `omatainer ctl status` (see [CLI & Unix Socket IPC](#cli--unix-socket-ipc)).
 
 <details>
 <summary>Manual download & SHA-256 verification (or wget fallback)</summary>
@@ -104,11 +112,39 @@ rm -rf "$tmp"
 <details>
 <summary>Installer options (--dry-run, --version, --from-dir, --from-source)</summary>
 
+Preview planned actions without modifying any files:
+
 ```bash
-bash "$tmp/install.sh" --dry-run            # Preview planned actions without modifying any files
-bash "$tmp/install.sh" --version v0.1.2     # Pin a specific release tag (or set OMATAINER_VERSION=v0.1.2)
-bash "$tmp/install.sh" --from-dir ./dist    # Install offline from a local directory with SHA256SUMS + tarball
-bash ./install.sh --from-source             # Build from a local git clone using Cargo
+(
+  tmp="$(mktemp -d)" || exit 1
+  trap 'rm -rf -- "$tmp"' EXIT
+  curl --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL \
+    https://github.com/michaelmonetized/omatainer/releases/latest/download/install.sh > "$tmp/install.sh" && \
+    bash "$tmp/install.sh" --dry-run
+)
+```
+
+Replace `--dry-run` in the command above with any of these options:
+
+| Option | Effect |
+| --- | --- |
+| `--dry-run` | Preview planned actions without modifying any files |
+| `--bin-only` | Force standalone Linux install (binary, `.desktop` launcher, icon, config dir) |
+| `--version v0.1.2` | Pin a specific release tag (or set `OMATAINER_VERSION=v0.1.2`) |
+| `--help` | Print all installer options and exit |
+
+Offline install from a local directory containing `install.sh`, `SHA256SUMS`, and the release tarball:
+
+```bash
+bash ./dist/install.sh --from-dir ./dist
+```
+
+Build and install from a local git clone using Cargo:
+
+```bash
+git clone https://github.com/michaelmonetized/omatainer.git
+cd omatainer
+bash ./install.sh --from-source
 ```
 
 </details>
@@ -250,11 +286,15 @@ omarchy-shell -q omatainer togglePlay
 
 ## Troubleshooting
 
-- **Prebuilt installer reports unsupported architecture, `GLIBC_` mismatch, or missing `libasound.so.2`:** Prebuilt binaries target 64-bit Intel/AMD Linux (`x86_64`, glibc 2.35+ — Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch, Omarchy). On ARM64, older distros, or NixOS/musl, follow [Build from Source](#build-from-source-arm64-older-distros-or-developers) (`git clone https://github.com/michaelmonetized/omatainer.git && cd omatainer && ./scripts/install-omarchy.sh`). If `libasound.so.2` is missing on a minimal desktop, install the distro package listed in [Runtime Dependencies](#runtime-dependencies-prebuilt-binary).
+- **Installer reports non-Linux OS (`detected OS 'Darwin'`), unsupported architecture (`aarch64`), `GLIBC_` mismatch, dynamic-loader error (`prebuilt binary cannot execute on this dynamic loader` / `ld-linux-x86-64.so.2`), or missing `libasound.so.2`:** Omatainer is Linux-only, and prebuilt binaries target 64-bit Intel/AMD Linux (`x86_64`, glibc 2.35+ — Ubuntu 22.04+, Debian 12+, Fedora 36+, Arch, Omarchy). On ARM64, older distros, or musl, follow [Build from Source](#build-from-source-arm64-older-distros-or-developers) (`git clone https://github.com/michaelmonetized/omatainer.git && cd omatainer && ./scripts/install-omarchy.sh`); on NixOS, enable `programs.nix-ld` or build from source. If `libasound.so.2` is missing on a minimal desktop, install the distro package listed in [Runtime Dependencies](#runtime-dependencies-prebuilt-binary).
+- **Installer fails with `error: refusing to run as root`:** Both `install.sh` and `scripts/install-omarchy.sh` install per-user under `$HOME/.local` and `$XDG_CONFIG_HOME` and refuse `root`. Re-run as your normal desktop user without `sudo`.
+- **`omatainer --version` works, but the window fails to open:** Confirm you are inside an active graphical Wayland or X11 session (`WAYLAND_DISPLAY` or `DISPLAY` is set — not a bare TTY or non-forwarded SSH shell) and that OpenGL/EGL (`libEGL.so.1` / `libGL.so.1`) and `libxkbcommon.so.0` are installed (see [Runtime Dependencies](#runtime-dependencies-prebuilt-binary)).
 - **App opens with `SILENT` in the top bar (no sound):** PipeWire or ALSA reported no default output device. Check `wpctl status` or `pactl info` (ensure PipeWire/WirePlumber is running and an output sink is active), then restart `omatainer`. Omatainer intentionally stays usable in silent mode instead of crashing.
 - **`omatainer: command not found` after install:** `~/.local/bin` is not in your shell `$PATH`. You can already open **Omatainer** from your desktop application launcher (the `.desktop` file embeds the full binary path), run `~/.local/bin/omatainer` directly, or add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile (`fish_add_path ~/.local/bin` in fish).
-- **USB MIDI controller is plugged in but unresponsive:** Press `Ctrl+M` (or click `MIDI` in the top bar) to verify the device is listed. On Linux, ensure your user belongs to the `audio` group (or has PipeWire/ALSA sequencer permissions) and plug in the controller before launching `omatainer`.
-- **Launching `omatainer` exits immediately with `info: omatainer is already running`:** Another instance holds `omatainer.lock` in your runtime directory. Switch to the existing window, or isolate a second test instance with `OMATAINER_RUNTIME_DIR="$(mktemp -d)" omatainer`.
+- **USB MIDI controller is plugged in but unresponsive:** Press `Ctrl+M` (or click `MIDI` in the top bar) to check detected devices — if it only lists `keyboard + mouse · built-in`, no USB MIDI port was visible at launch. On Linux, ensure your user belongs to the `audio` group (or has PipeWire/ALSA sequencer permissions), connect the controller before starting `omatainer`, and restart the app.
+- **`omatainer ctl ...` fails with `error: omatainer is not running` or `runtime dir <path> has insecure permissions <mode> (must be 0700)`:** Launch the `omatainer` GUI first so it binds its Unix control socket. If you set a custom `OMATAINER_RUNTIME_DIR`, use a dedicated non-symlink directory owned by your user with `0700` permissions (for example `install -d -m 700 "$HOME/.cache/omatainer-rt"` or `chmod 700 "$OMATAINER_RUNTIME_DIR"` — never change permissions on `/tmp`), ensure `XDG_RUNTIME_DIR` is not group/world-writable, and pass the same `OMATAINER_RUNTIME_DIR` to both `omatainer` and `omatainer ctl ...`.
+- **Launching `omatainer` exits immediately with `info: omatainer is already running`:** Another instance holds `omatainer.lock` in your runtime directory. Switch to the existing window, or isolate a second test instance with `OMATAINER_RUNTIME_DIR="$(mktemp -d)" omatainer` (using that same `OMATAINER_RUNTIME_DIR` for any `omatainer ctl` commands targeting it).
+- **Status bar reports `load failed (...)` when loading a track:** Omatainer decodes `.wav`, `.mp3`, `.flac`, `.ogg`, `.aiff`/`.aif`, `.m4a`, and `.aac` files. Verify the file is readable, uncorrupted, and not DRM-protected.
 - **Omarchy bar chip shows `engine idle`:** Left-click the chip and click **Open** (or press `SUPER+O`). After upgrading, the installer restarts any stale `omatainer ctl follow` worker automatically.
 - **`?` does not open shortcuts on a non-US keyboard layout:** Press **`F1`** or click **`? Keys`** in the top-right corner of the status bar.
 

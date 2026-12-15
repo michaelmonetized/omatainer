@@ -696,10 +696,14 @@ main() {
       delegate_installer "$SCRIPT_DIR/scripts/install-omarchy.sh" "${forward_args[@]}"
       return $?
     fi
+    local bin_only_hint=""
+    if [[ "$BIN_ONLY" -eq 1 ]]; then
+      bin_only_hint=" --bin-only"
+    fi
     die "--from-source requires a local git checkout with Cargo.toml. Run:
   git clone https://github.com/michaelmonetized/omatainer.git
   cd omatainer
-  ./scripts/install-omarchy.sh${BIN_ONLY:+ --bin-only}"
+  ./scripts/install-omarchy.sh${bin_only_hint}"
   fi
 
   # Mode 2: Offline local unpacked release tarball auto-detection

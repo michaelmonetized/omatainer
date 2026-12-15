@@ -745,6 +745,13 @@ test_install_sh_cli_and_piped() {
   local no_src_err=""
   no_src_err="$(bash -s -- --from-source < "$ROOT_INSTALLER" 2>&1)" && fail "piped --from-source should fail"
   grep -Fq "git clone" <<< "$no_src_err" || fail "missing git clone hint on --from-source outside repo"
+  grep -Fq "./scripts/install-omarchy.sh" <<< "$no_src_err" || fail "missing install-omarchy.sh hint on --from-source"
+  if grep -Fq -- "--bin-only" <<< "$no_src_err"; then
+    fail "piped --from-source without --bin-only unexpectedly included --bin-only hint: $no_src_err"
+  fi
+  local no_src_bin_err=""
+  no_src_bin_err="$(bash -s -- --from-source --bin-only < "$ROOT_INSTALLER" 2>&1)" && fail "piped --from-source --bin-only should fail"
+  grep -Fq -- "./scripts/install-omarchy.sh --bin-only" <<< "$no_src_bin_err" || fail "missing --bin-only hint on --from-source --bin-only"
 
   # Piped stdin + --from-dir + --bin-only (verifies BASH_SOURCE safe under set -u + read-only --from-dir)
   local h_pipe="$SANDBOX_ROOT/home_piped"
