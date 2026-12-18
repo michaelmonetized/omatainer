@@ -154,7 +154,8 @@ impl FxChain {
                 }
                 FxId::Chorus => {
                     self.chorus_ph = (self.chorus_ph + 0.7 / sr) % 1.0;
-                    self.chorus.time_samples = sr * (0.008 + 0.006 * (self.chorus_ph * std::f32::consts::TAU).sin());
+                    self.chorus.time_samples =
+                        sr * (0.008 + 0.006 * (self.chorus_ph * std::f32::consts::TAU).sin());
                     self.chorus.mix = s.mix;
                     self.chorus.tick(y)
                 }

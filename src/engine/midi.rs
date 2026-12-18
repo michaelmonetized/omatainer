@@ -25,6 +25,7 @@ pub struct Binding {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum Action {
     DeckPlay,
     DeckCue,
@@ -78,10 +79,14 @@ pub struct MidiDevice {
 
 pub struct MidiHub {
     _ins: Vec<MidiInputConnection<()>>,
+    #[allow(dead_code)]
     outs: Arc<Mutex<Vec<MidiOutputConnection>>>,
     pub devices: Arc<Mutex<Vec<MidiDevice>>>,
+    #[allow(dead_code)]
     pub log: Arc<Mutex<Vec<String>>>,
+    #[allow(dead_code)]
     pub learn: Arc<Mutex<Option<String>>>,
+    #[allow(dead_code)]
     shift: Arc<Mutex<[bool; 4]>>,
 }
 
@@ -174,18 +179,21 @@ impl MidiHub {
         }
     }
 
+    #[allow(dead_code)]
     pub fn send_clock_tick(&self) {
         if let Some(out) = self.outs.lock().first_mut() {
             let _ = out.send(&[0xF8]);
         }
     }
 
+    #[allow(dead_code)]
     pub fn send_clock_start(&self, start: bool) {
         if let Some(out) = self.outs.lock().first_mut() {
             let _ = out.send(&[if start { 0xFA } else { 0xFC }]);
         }
     }
 
+    #[allow(dead_code)]
     pub fn note_led(&self, ch: u8, note: u8, vel: u8) {
         if let Some(out) = self.outs.lock().first_mut() {
             let _ = out.send(&[0x90 | (ch & 0x0F), note, vel]);
@@ -213,10 +221,7 @@ fn handle_msg(
 
     {
         let mut l = log.lock();
-        l.push(format!(
-            "{dev} ch{} {kind_hi:02X} {d1} {d2}",
-            ch + 1
-        ));
+        l.push(format!("{dev} ch{} {kind_hi:02X} {d1} {d2}", ch + 1));
         if l.len() > 64 {
             let n = l.len() - 64;
             l.drain(0..n);
@@ -329,10 +334,7 @@ fn dispatch(
             });
         }
         Action::DeckJogTouch => {
-            let _ = cmd.send(Command::DeckTouch {
-                deck,
-                on: pressed,
-            });
+            let _ = cmd.send(Command::DeckTouch { deck, on: pressed });
         }
         Action::DeckPitch => {
             let _ = cmd.send(Command::DeckPitch { deck, value: rel });
@@ -501,15 +503,15 @@ fn rbind(ch: u8, cc: u8, action: Action, deck: u8, extra: u8) -> Binding {
 }
 
 pub fn builtin_maps() -> Vec<MidiMap> {
-    let mut maps = Vec::new();
-    maps.push(pioneer_ddj_fx());
-    maps.push(numark_ns7(true));
-    maps.push(numark_ns7(false));
-    maps.push(akai_apc_mini());
-    maps.push(akai_apc40());
-    maps.push(akai_mpk());
-    maps.push(class_compliant());
-    maps
+    vec![
+        pioneer_ddj_fx(),
+        numark_ns7(true),
+        numark_ns7(false),
+        akai_apc_mini(),
+        akai_apc40(),
+        akai_mpk(),
+        class_compliant(),
+    ]
 }
 
 /// Pioneer DDJ-FLX / DDJ-400 / DDJ-SB3 family ("DDJ-FX").

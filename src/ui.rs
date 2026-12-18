@@ -630,8 +630,7 @@ impl eframe::App for App {
                     self.status = if found > 0 {
                         format!("crate ready ({found} tracks + 2 built-in stems)")
                     } else {
-                        "crate ready (2 built-in stems; drop tracks or add files to ~/Music)"
-                            .into()
+                        "crate ready (2 built-in stems; drop tracks or add files to ~/Music)".into()
                     };
                 }
             }
@@ -906,6 +905,7 @@ impl App {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn cue_eq_col(
         &mut self,
         ui: &mut Ui,
@@ -1424,7 +1424,7 @@ impl App {
                             ));
                             ui.painter().rect_filled(hr, 4.0, if on { t.accent.gamma_multiply(0.45) } else { t.bg_dark });
                             ui.painter().rect_stroke(hr, 4.0, st(1.0, if on { t.accent } else { t.muted.gamma_multiply(0.5) }), egui::StrokeKind::Inside);
-                            ui.painter().text(hr.center(), egui::Align2::CENTER_CENTER, &format!("{}", sc + 1), FontId::proportional(11.0), t.fg);
+                            ui.painter().text(hr.center(), egui::Align2::CENTER_CENTER, format!("{}", sc + 1), FontId::proportional(11.0), t.fg);
                             if hresp.clicked() {
                                 if ui.input(|i| i.modifiers.shift) {
                                     self.send(Command::AddScene { scene: sc as u8 });
@@ -1572,8 +1572,8 @@ impl App {
                     {
                         self.send(Command::FxMix { slot: i, value: m });
                     }
-                    for pi in 0..3 {
-                        let mut v = p[pi];
+                    for (pi, &pval) in p.iter().enumerate().take(3) {
+                        let mut v = pval;
                         if ui.add(egui::Slider::new(&mut v, 0.0..=1.0)).changed() {
                             self.send(Command::FxParam {
                                 slot: i,
@@ -1634,10 +1634,9 @@ fn parse_tags(stem: &str) -> (f32, String) {
                 | "EB"
                 | "GB"
                 | "AB"
-        ) {
-            if tok.len() <= 3 {
-                key = u;
-            }
+        ) && tok.len() <= 3
+        {
+            key = u;
         }
     }
     (bpm, key)
@@ -2057,6 +2056,7 @@ fn vertical_wave(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fader(
     ui: &mut Ui,
     t: &Theme,

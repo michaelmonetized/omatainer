@@ -48,6 +48,7 @@ pub struct Clip {
     pub notes: Vec<MidiNote>,
     pub gain: f32,
     #[serde(skip)]
+    #[allow(dead_code)]
     pub audio: Option<Arc<Sample>>,
 }
 
@@ -117,8 +118,9 @@ pub struct DeckRt {
     pub gain: f32,
     pub eq: ThreeBand,
     pub filter: Svf,
+    #[allow(dead_code)]
     pub filter_morph: f32, // 0.5 = bypass-ish, 0 LP 1 HP. 0.5 + offset
-    pub filter_amt: f32,   // 0.5 = noon
+    pub filter_amt: f32, // 0.5 = noon
     pub pfl: bool,
     pub hotcues: [HotCue; HOTCUES],
     pub loop_on: bool,
@@ -230,6 +232,7 @@ pub struct RtEngine {
     pub library_sel: usize,
     pub cmd_rx: crossbeam_channel::Receiver<Command>,
     pub snap: Arc<Mutex<Snapshot>>,
+    #[allow(dead_code)]
     clock_accum: f64,
     cpu_acc: f32,
     frames_done: u64,
@@ -364,6 +367,7 @@ impl Default for Snapshot {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)]
 pub enum Command {
     Play,
     Stop,
@@ -371,64 +375,190 @@ pub enum Command {
     Record,
     Tap(Instant),
     SetBpm(f32),
-    LaunchClip { track: u8, scene: u8 },
-    LaunchScene { scene: u8 },
-    StopTrack { track: u8 },
-    DeckPlay { deck: u8 },
-    DeckCue { deck: u8 },
-    DeckSync { deck: u8 },
-    DeckJog { deck: u8, delta: f32 },
-    DeckTouch { deck: u8, on: bool },
-    DeckPitch { deck: u8, value: f32 },
-    DeckGain { deck: u8, value: f32 },
-    DeckEq { deck: u8, band: u8, value: f32 },
-    DeckFilter { deck: u8, value: f32 },
-    DeckPfl { deck: u8 },
-    DeckHotCue { deck: u8, pad: u8, del: bool },
-    DeckLoop { deck: u8, beats: f32 },
-    DeckLoopIn { deck: u8 },
-    DeckLoopOut { deck: u8 },
-    DeckLoadSelected { deck: u8 },
-    DeckVinyl { deck: u8 },
-    DeckKeylock { deck: u8 },
-    DeckAudio { deck: u8, audio: Arc<Sample> },
-    DeckSeek { deck: u8, frac: f32 },
-    DeckUnload { deck: u8 },
-    LoadBuiltin { deck: u8, stem: u8 },
+    LaunchClip {
+        track: u8,
+        scene: u8,
+    },
+    LaunchScene {
+        scene: u8,
+    },
+    StopTrack {
+        track: u8,
+    },
+    DeckPlay {
+        deck: u8,
+    },
+    DeckCue {
+        deck: u8,
+    },
+    DeckSync {
+        deck: u8,
+    },
+    DeckJog {
+        deck: u8,
+        delta: f32,
+    },
+    DeckTouch {
+        deck: u8,
+        on: bool,
+    },
+    DeckPitch {
+        deck: u8,
+        value: f32,
+    },
+    DeckGain {
+        deck: u8,
+        value: f32,
+    },
+    DeckEq {
+        deck: u8,
+        band: u8,
+        value: f32,
+    },
+    DeckFilter {
+        deck: u8,
+        value: f32,
+    },
+    DeckPfl {
+        deck: u8,
+    },
+    DeckHotCue {
+        deck: u8,
+        pad: u8,
+        del: bool,
+    },
+    DeckLoop {
+        deck: u8,
+        beats: f32,
+    },
+    DeckLoopIn {
+        deck: u8,
+    },
+    DeckLoopOut {
+        deck: u8,
+    },
+    DeckLoadSelected {
+        deck: u8,
+    },
+    DeckVinyl {
+        deck: u8,
+    },
+    DeckKeylock {
+        deck: u8,
+    },
+    DeckAudio {
+        deck: u8,
+        audio: Arc<Sample>,
+    },
+    DeckSeek {
+        deck: u8,
+        frac: f32,
+    },
+    DeckUnload {
+        deck: u8,
+    },
+    LoadBuiltin {
+        deck: u8,
+        stem: u8,
+    },
     Xfader(f32),
     Master(f32),
     CueMix(f32),
-    TrackGain { track: u8, value: f32 },
-    TrackPan { track: u8, value: f32 },
-    Mute { track: u8 },
-    Solo { track: u8 },
-    Arm { track: u8 },
+    TrackGain {
+        track: u8,
+        value: f32,
+    },
+    TrackPan {
+        track: u8,
+        value: f32,
+    },
+    Mute {
+        track: u8,
+    },
+    Solo {
+        track: u8,
+    },
+    Arm {
+        track: u8,
+    },
     Browse(f32),
-    Select { track: usize, scene: usize },
+    Select {
+        track: usize,
+        scene: usize,
+    },
     SelectDeck(usize),
     SetView(View),
-    LiveNoteOn { ch: u8, note: u8, vel: u8 },
-    LiveNoteOff { ch: u8, note: u8 },
-    SetNotes { track: u8, scene: u8, notes: Vec<MidiNote> },
-    FxWet { slot: u8, value: f32 },
-    FxSelect { slot: u8 },
+    LiveNoteOn {
+        ch: u8,
+        note: u8,
+        vel: u8,
+    },
+    LiveNoteOff {
+        ch: u8,
+        note: u8,
+    },
+    SetNotes {
+        track: u8,
+        scene: u8,
+        notes: Vec<MidiNote>,
+    },
+    FxWet {
+        slot: u8,
+        value: f32,
+    },
+    FxSelect {
+        slot: u8,
+    },
     Quant(f32),
     Metronome,
-    LearnCapture { param: String, ch: u8, d1: u8, d2: u8, status: u8 },
+    LearnCapture {
+        param: String,
+        ch: u8,
+        d1: u8,
+        d2: u8,
+        status: u8,
+    },
     NudgeBpm(f32),
     ToggleQuant,
-    DeckLoopDouble { deck: u8 },
-    DeckLoopHalf { deck: u8 },
-    DeckReloop { deck: u8 },
+    DeckLoopDouble {
+        deck: u8,
+    },
+    DeckLoopHalf {
+        deck: u8,
+    },
+    DeckReloop {
+        deck: u8,
+    },
     DeckMatch,
-    DeckEqCut { deck: u8, band: u8 },
-    DeckEqSolo { deck: u8, band: u8 },
-    DeckPitchRange { deck: u8 },
-    FireClip { track: u8, scene: u8, looping: bool },
-    ToggleScene { scene: u8 },
-    RestartScene { scene: u8 },
-    AddScene { scene: u8 },
-    SamplerPad { pad: u8, on: bool },
+    DeckEqCut {
+        deck: u8,
+        band: u8,
+    },
+    DeckEqSolo {
+        deck: u8,
+        band: u8,
+    },
+    DeckPitchRange {
+        deck: u8,
+    },
+    FireClip {
+        track: u8,
+        scene: u8,
+        looping: bool,
+    },
+    ToggleScene {
+        scene: u8,
+    },
+    RestartScene {
+        scene: u8,
+    },
+    AddScene {
+        scene: u8,
+    },
+    SamplerPad {
+        pad: u8,
+        on: bool,
+    },
     SamplerBank(usize),
     SamplerInst(i8),
     SamplerOct(i8),
@@ -437,8 +567,15 @@ pub enum Command {
     CloseFx,
     FxAdd(u8),
     FxToggle(usize),
-    FxMix { slot: usize, value: f32 },
-    FxParam { slot: usize, p: u8, value: f32 },
+    FxMix {
+        slot: usize,
+        value: f32,
+    },
+    FxParam {
+        slot: usize,
+        p: u8,
+        value: f32,
+    },
 }
 
 impl RtEngine {
@@ -603,12 +740,42 @@ impl RtEngine {
             name: "Bassline".into(),
             bars: 1.0,
             notes: vec![
-                MidiNote { pitch: 36, start: 0.0, len: 0.7, vel: 100 },
-                MidiNote { pitch: 36, start: 0.75, len: 0.2, vel: 80 },
-                MidiNote { pitch: 43, start: 1.5, len: 0.45, vel: 96 },
-                MidiNote { pitch: 41, start: 2.5, len: 0.45, vel: 90 },
-                MidiNote { pitch: 36, start: 3.0, len: 0.4, vel: 100 },
-                MidiNote { pitch: 38, start: 3.5, len: 0.4, vel: 86 },
+                MidiNote {
+                    pitch: 36,
+                    start: 0.0,
+                    len: 0.7,
+                    vel: 100,
+                },
+                MidiNote {
+                    pitch: 36,
+                    start: 0.75,
+                    len: 0.2,
+                    vel: 80,
+                },
+                MidiNote {
+                    pitch: 43,
+                    start: 1.5,
+                    len: 0.45,
+                    vel: 96,
+                },
+                MidiNote {
+                    pitch: 41,
+                    start: 2.5,
+                    len: 0.45,
+                    vel: 90,
+                },
+                MidiNote {
+                    pitch: 36,
+                    start: 3.0,
+                    len: 0.4,
+                    vel: 100,
+                },
+                MidiNote {
+                    pitch: 38,
+                    start: 3.5,
+                    len: 0.4,
+                    vel: 86,
+                },
             ],
             gain: 0.95,
             audio: None,
@@ -618,12 +785,42 @@ impl RtEngine {
             name: "Stab".into(),
             bars: 2.0,
             notes: vec![
-                MidiNote { pitch: 60, start: 0.0, len: 0.45, vel: 78 },
-                MidiNote { pitch: 64, start: 0.0, len: 0.45, vel: 70 },
-                MidiNote { pitch: 67, start: 0.0, len: 0.45, vel: 70 },
-                MidiNote { pitch: 62, start: 4.0, len: 0.45, vel: 74 },
-                MidiNote { pitch: 65, start: 4.0, len: 0.45, vel: 68 },
-                MidiNote { pitch: 69, start: 4.0, len: 0.45, vel: 68 },
+                MidiNote {
+                    pitch: 60,
+                    start: 0.0,
+                    len: 0.45,
+                    vel: 78,
+                },
+                MidiNote {
+                    pitch: 64,
+                    start: 0.0,
+                    len: 0.45,
+                    vel: 70,
+                },
+                MidiNote {
+                    pitch: 67,
+                    start: 0.0,
+                    len: 0.45,
+                    vel: 70,
+                },
+                MidiNote {
+                    pitch: 62,
+                    start: 4.0,
+                    len: 0.45,
+                    vel: 74,
+                },
+                MidiNote {
+                    pitch: 65,
+                    start: 4.0,
+                    len: 0.45,
+                    vel: 68,
+                },
+                MidiNote {
+                    pitch: 69,
+                    start: 4.0,
+                    len: 0.45,
+                    vel: 68,
+                },
             ],
             gain: 0.7,
             audio: None,
@@ -633,9 +830,24 @@ impl RtEngine {
             name: "Pad".into(),
             bars: 2.0,
             notes: vec![
-                MidiNote { pitch: 48, start: 0.0, len: 7.5, vel: 64 },
-                MidiNote { pitch: 55, start: 0.0, len: 7.5, vel: 52 },
-                MidiNote { pitch: 60, start: 0.0, len: 7.5, vel: 48 },
+                MidiNote {
+                    pitch: 48,
+                    start: 0.0,
+                    len: 7.5,
+                    vel: 64,
+                },
+                MidiNote {
+                    pitch: 55,
+                    start: 0.0,
+                    len: 7.5,
+                    vel: 52,
+                },
+                MidiNote {
+                    pitch: 60,
+                    start: 0.0,
+                    len: 7.5,
+                    vel: 48,
+                },
             ],
             gain: 0.55,
             audio: None,
@@ -771,9 +983,7 @@ impl RtEngine {
                 if arp {
                     let mut chord: Vec<u8> = notes
                         .iter()
-                        .filter(|n| {
-                            local >= n.start as f64 && local < (n.start + n.len) as f64
-                        })
+                        .filter(|n| local >= n.start as f64 && local < (n.start + n.len) as f64)
                         .map(|n| n.pitch)
                         .collect();
                     chord.sort_unstable();
@@ -800,9 +1010,7 @@ impl RtEngine {
                             if kind == 0 {
                                 self.trig_drum(ti, n.pitch, n.vel as f32 / 127.0);
                             } else {
-                                self.tracks[ti]
-                                    .poly
-                                    .note_on(n.pitch, n.vel as f32 / 127.0);
+                                self.tracks[ti].poly.note_on(n.pitch, n.vel as f32 / 127.0);
                             }
                         }
                         let end = n.start as f64 + n.len as f64;
@@ -1020,9 +1228,14 @@ impl RtEngine {
             Command::Record => self.recording = !self.recording,
             Command::Tap(t) => {
                 self.tap.push(t);
-                self.tap.retain(|x| t.duration_since(*x) < Duration::from_secs(3));
+                self.tap
+                    .retain(|x| t.duration_since(*x) < Duration::from_secs(3));
                 if self.tap.len() >= 2 {
-                    let dts: Vec<f32> = self.tap.windows(2).map(|w| w[1].duration_since(w[0]).as_secs_f32()).collect();
+                    let dts: Vec<f32> = self
+                        .tap
+                        .windows(2)
+                        .map(|w| w[1].duration_since(w[0]).as_secs_f32())
+                        .collect();
                     let avg = dts.iter().sum::<f32>() / dts.len() as f32;
                     if avg > 0.2 && avg < 1.5 {
                         self.bpm = (60.0 / avg).clamp(60.0, 200.0);
@@ -1331,8 +1544,8 @@ impl RtEngine {
                         };
                     }
                     if self.tracks[t].clips[scene].kind == ClipKind::Midi {
-                        let start = self.beat.fract() as f32
-                            + (self.beat.floor() as i64 % 4) as f32;
+                        let start =
+                            self.beat.fract() as f32 + (self.beat.floor() as i64 % 4) as f32;
                         self.tracks[t].clips[scene].notes.push(MidiNote {
                             pitch: note,
                             start,
@@ -1346,7 +1559,11 @@ impl RtEngine {
                 let t = self.selected_track;
                 self.tracks[t].poly.note_off(note);
             }
-            Command::SetNotes { track, scene, notes } => {
+            Command::SetNotes {
+                track,
+                scene,
+                notes,
+            } => {
                 let t = track as usize;
                 let s = scene as usize;
                 if t < TRACKS && s < SCENES {
@@ -1462,12 +1679,20 @@ impl RtEngine {
                 let d = &mut self.decks[deck as usize % DECKS];
                 d.pitch_range = (d.pitch_range + 1) % 3;
             }
-            Command::FireClip { track, scene, looping } => {
+            Command::FireClip {
+                track,
+                scene,
+                looping,
+            } => {
                 if (scene as usize) >= SCENES || (track as usize) >= self.tracks.len() {
                     return;
                 }
                 self.apply(Command::LaunchClip { track, scene });
-                if let Some(p) = self.tracks.get_mut(track as usize).and_then(|t| t.playing.as_mut()) {
+                if let Some(p) = self
+                    .tracks
+                    .get_mut(track as usize)
+                    .and_then(|t| t.playing.as_mut())
+                {
                     p.looping = looping;
                 }
             }
@@ -1475,7 +1700,10 @@ impl RtEngine {
                 if (scene as usize) >= SCENES {
                     return;
                 }
-                let active = self.tracks.iter().any(|t| t.playing.map(|p| p.scene) == Some(scene));
+                let active = self
+                    .tracks
+                    .iter()
+                    .any(|t| t.playing.map(|p| p.scene) == Some(scene));
                 if active {
                     for t in &mut self.tracks {
                         if t.playing.map(|p| p.scene) == Some(scene) {
@@ -1546,7 +1774,9 @@ impl RtEngine {
                     self.tracks[self.selected_track].poly.note_off(pitch);
                 }
             }
-            Command::SamplerBank(i) => self.sampler_bank = i.min(self.sampler_banks.len().saturating_sub(1)),
+            Command::SamplerBank(i) => {
+                self.sampler_bank = i.min(self.sampler_banks.len().saturating_sub(1))
+            }
             Command::SamplerInst(i) => {
                 self.sampler_inst = i;
                 let kind = if i < 0 { 0 } else { i.min(2) as u8 };
@@ -1567,15 +1797,17 @@ impl RtEngine {
                     bump(&mut self.sampler_poly.voices);
                     bump(&mut self.tracks[self.selected_track].poly.voices);
                     let rate = 2f32.powi((self.sampler_oct - 3) as i32);
-                    for slot in &mut self.pad_voices {
-                        if let Some((_, _, r)) = slot {
-                            *r = rate;
-                        }
+                    for (_, _, r) in self.pad_voices.iter_mut().flatten() {
+                        *r = rate;
                     }
                 }
             }
             Command::OpenFxTrack(t) => {
-                self.fx_view = if self.fx_view == t as i16 { -1 } else { t as i16 };
+                self.fx_view = if self.fx_view == t as i16 {
+                    -1
+                } else {
+                    t as i16
+                };
             }
             Command::OpenFxScene(s) => {
                 let id = 100 + s as i16;
@@ -1583,7 +1815,9 @@ impl RtEngine {
             }
             Command::CloseFx => self.fx_view = -1,
             Command::FxAdd(kind) => {
-                let id = *fx::FxId::all().get(kind as usize).unwrap_or(&fx::FxId::Delay);
+                let id = *fx::FxId::all()
+                    .get(kind as usize)
+                    .unwrap_or(&fx::FxId::Delay);
                 self.active_chain().slots.push(fx::FxSlot::new(id));
             }
             Command::FxToggle(slot) => {
@@ -1640,10 +1874,13 @@ impl RtEngine {
                 armed: t.armed,
                 meter: t.meter,
                 playing_scene: t.playing.map(|p| p.scene as i8).unwrap_or(-1),
-                clip_progress: t.playing.map(|p| {
-                    let len = (t.clips[p.scene as usize].bars.max(0.25) * 4.0) as f64;
-                    ((self.beat - p.start_beat).rem_euclid(len) / len) as f32
-                }).unwrap_or(0.0),
+                clip_progress: t
+                    .playing
+                    .map(|p| {
+                        let len = (t.clips[p.scene as usize].bars.max(0.25) * 4.0) as f64;
+                        ((self.beat - p.start_beat).rem_euclid(len) / len) as f32
+                    })
+                    .unwrap_or(0.0),
                 clip_looping: t.playing.map(|p| p.looping).unwrap_or(false),
                 clips: t
                     .clips
@@ -1685,13 +1922,17 @@ impl RtEngine {
                     .as_ref()
                     .map(|a| Arc::clone(&a.peaks))
                     .unwrap_or_default(),
-                duration: d.audio.as_ref().map(|a| {
-                    if a.sr == 0 {
-                        0.0
-                    } else {
-                        a.frames() as f32 / a.sr as f32
-                    }
-                }).unwrap_or(0.0),
+                duration: d
+                    .audio
+                    .as_ref()
+                    .map(|a| {
+                        if a.sr == 0 {
+                            0.0
+                        } else {
+                            a.frames() as f32 / a.sr as f32
+                        }
+                    })
+                    .unwrap_or(0.0),
                 eq_cut: d.eq_cut,
                 eq_solo: d.eq_solo,
                 pitch_range: d.pitch_range,
@@ -1832,7 +2073,12 @@ fn demo_stems(sr: u32, bpm: f32) -> (Arc<Sample>, Arc<Sample>) {
     let mut harm = vec![0.0f32; frames * 2];
     for b in 0..16 {
         let t = b as f64;
-        splat(&mut drums, (t * spb) as usize, &kit[0], if b % 2 == 0 { 1.0 } else { 0.86 });
+        splat(
+            &mut drums,
+            (t * spb) as usize,
+            &kit[0],
+            if b % 2 == 0 { 1.0 } else { 0.86 },
+        );
         splat(&mut drums, (t * spb) as usize, &kit[2], 0.5);
         splat(&mut drums, ((t + 0.5) * spb) as usize, &kit[2], 0.68);
         if b % 4 == 1 || b % 4 == 3 {
@@ -1991,9 +2237,7 @@ impl Engine {
             Ok(out) => (Some(out), None, None, None),
             Err(err) => {
                 let msg = err.to_string();
-                eprintln!(
-                    "warning: audio output unavailable ({msg}); starting in silent mode"
-                );
+                eprintln!("warning: audio output unavailable ({msg}); starting in silent mode");
                 rt.lock().set_sample_rate(48000);
                 let (stop, handle) = spawn_silent_ticker(rt.clone());
                 (None, Some(msg), Some(stop), handle)
@@ -2065,6 +2309,7 @@ impl Engine {
         s
     }
 
+    #[allow(dead_code)]
     pub fn notes(&self, track: usize, scene: usize) -> Vec<MidiNote> {
         self.rt
             .lock()
@@ -2226,7 +2471,10 @@ mod tests {
             locked_ratio < unlocked_ratio * 0.7 || locked_ratio < 0.12,
             "keylock should keep pitch closer: lock={locked_ratio} free={unlocked_ratio} zcr lock={l_lo}/{l_hi} free={u_lo}/{u_hi}"
         );
-        assert!(l_lo > 20.0 && l_hi > 20.0, "keylock produced silence zcr={l_lo}/{l_hi}");
+        assert!(
+            l_lo > 20.0 && l_hi > 20.0,
+            "keylock produced silence zcr={l_lo}/{l_hi}"
+        );
     }
 
     /// C2: match arms unfavored rate to favored pitched BPM and does not jump favored pos.
@@ -2248,7 +2496,10 @@ mod tests {
             rt.decks[1].sync_bpm,
             fav_bpm
         );
-        assert!((rt.decks[0].pos - fav_pos).abs() < 1.0, "favored playhead jumped");
+        assert!(
+            (rt.decks[0].pos - fav_pos).abs() < 1.0,
+            "favored playhead jumped"
+        );
         rt.xfader = 0.8;
         rt.apply(Command::DeckMatch);
         let fav_b = rt.decks[1].audio.as_ref().unwrap().bpm * rt.decks[1].pitch_rate();
@@ -2281,7 +2532,10 @@ mod tests {
         rt.apply(Command::SamplerBank(1));
         rt.apply(Command::SamplerPad { pad: 0, on: true });
         let perc = rt.pad_voices[0].as_ref().unwrap().0.name.clone();
-        assert_ne!(kit, perc, "bank switch must change pad 0 sample ({kit} vs {perc})");
+        assert_ne!(
+            kit, perc,
+            "bank switch must change pad 0 sample ({kit} vs {perc})"
+        );
     }
 
     /// C4: down=on / up=off; octave doubles sample rate and transposes held notes.
@@ -2289,10 +2543,16 @@ mod tests {
     fn contract_held_pads_and_octave() {
         let mut rt = engine();
         rt.apply(Command::SamplerPad { pad: 0, on: true });
-        assert!(rt.pad_voices[0].is_some(), "sample pad down must start a voice");
+        assert!(
+            rt.pad_voices[0].is_some(),
+            "sample pad down must start a voice"
+        );
         let r0 = rt.pad_voices[0].as_ref().unwrap().2;
         rt.apply(Command::SamplerPad { pad: 0, on: false });
-        assert!(rt.pad_voices[0].is_some(), "one-shot may ring after release");
+        assert!(
+            rt.pad_voices[0].is_some(),
+            "one-shot may ring after release"
+        );
         rt.apply(Command::SamplerOct(1));
         assert!((rt.pad_voices[0].as_ref().unwrap().2 / r0 - 2.0).abs() < 1e-4);
 
@@ -2300,14 +2560,17 @@ mod tests {
         rt.apply(Command::SamplerInst(1));
         rt.apply(Command::SamplerPad { pad: 3, on: true });
         assert!(
-            rt.sampler_poly.voices.iter().any(|v| matches!(v.env.stage, 1 | 2 | 3)),
+            rt.sampler_poly
+                .voices
+                .iter()
+                .any(|v| matches!(v.env.stage, 1..=3)),
             "instrument pad down must hold a voice"
         );
         let note = rt
             .sampler_poly
             .voices
             .iter()
-            .find(|v| matches!(v.env.stage, 1 | 2 | 3))
+            .find(|v| matches!(v.env.stage, 1..=3))
             .unwrap()
             .note;
         rt.apply(Command::SamplerOct(1));

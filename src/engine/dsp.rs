@@ -26,7 +26,9 @@ pub struct Svf {
 
 impl Svf {
     pub fn process(&mut self, x: f32, cutoff: f32, res: f32, sr: f32, morph: f32) -> f32 {
-        let f = (std::f32::consts::PI * cutoff / sr).clamp(0.0001, 0.45).tan();
+        let f = (std::f32::consts::PI * cutoff / sr)
+            .clamp(0.0001, 0.45)
+            .tan();
         let g = f;
         let k = 2.0 - res.clamp(0.0, 0.95) * 1.8;
         let a1 = 1.0 / (1.0 + g * (g + k));
@@ -134,12 +136,15 @@ impl Reverb {
             x.fb = 0.72;
             x.mix = 1.0;
         }
-        Self { delays: d, mix: 0.0 }
+        Self {
+            delays: d,
+            mix: 0.0,
+        }
     }
     pub fn tick(&mut self, x: f32) -> f32 {
         let mut y = 0.0;
         for (i, d) in self.delays.iter_mut().enumerate() {
-            let s = if i % 2 == 0 { x } else { x * -1.0 };
+            let s = if i % 2 == 0 { x } else { -x };
             y += d.tick(s);
         }
         x * (1.0 - self.mix) + (y * 0.25) * self.mix
@@ -213,6 +218,7 @@ pub struct Voice {
     pub phase: f32,
     pub phase2: f32,
     pub env: Env,
+    #[allow(dead_code)]
     pub cutoff: f32,
     pub kind: u8, // 0 analog bass, 1 keys, 2 pad
 }
@@ -266,6 +272,7 @@ impl Voice {
 pub struct Poly {
     pub voices: Vec<Voice>,
     pub filters: Vec<Svf>,
+    #[allow(dead_code)]
     pub kind: u8,
     pub cutoff: f32,
 }
@@ -322,6 +329,7 @@ pub struct Sample {
     pub data: Vec<f32>,
     pub peaks: std::sync::Arc<Vec<[f32; 3]>>,
     pub bpm: f32,
+    #[allow(dead_code)]
     pub path: String,
 }
 
@@ -359,6 +367,7 @@ impl Sample {
     }
 }
 
+#[allow(dead_code)]
 pub fn db(g: f32) -> f32 {
     if g <= 0.0001 {
         0.0
@@ -376,6 +385,7 @@ pub fn xfader_gains(x: f32, curve: f32) -> (f32, f32) {
     (a, b)
 }
 
+#[allow(dead_code)]
 pub fn cubic(p: f32) -> f32 {
     p * p * (3.0 - 2.0 * p)
 }
@@ -384,6 +394,7 @@ pub fn limiter(x: f32) -> f32 {
     x.tanh()
 }
 
+#[allow(dead_code)]
 pub fn midi_to_hz(n: u8) -> f32 {
     440.0 * 2f32.powf((n as f32 - 69.0) / 12.0)
 }
@@ -419,7 +430,11 @@ pub fn synth_drum(kind: u8, sr: u32) -> Vec<f32> {
                 let env = (-t * 8.5).exp();
                 let hz = 148.0 * (-t * 18.0).exp() + 38.0;
                 ph += hz / sr as f32;
-                let click = if t < 0.003 { (1.0 - t / 0.003) * 0.4 } else { 0.0 };
+                let click = if t < 0.003 {
+                    (1.0 - t / 0.003) * 0.4
+                } else {
+                    0.0
+                };
                 *s = (ph * std::f32::consts::TAU).sin() * env + click;
             }
         }
@@ -512,7 +527,7 @@ pub fn peaks_3band(data: &[f32], ch: u16, buckets: usize) -> Vec<[f32; 3]> {
     let mut out = vec![[0.0f32; 3]; buckets];
     let mut lp = 0.0f32;
     let mut bp = 0.0f32;
-    for b in 0..buckets {
+    for (b, slot) in out.iter_mut().enumerate() {
         let a = b * frames / buckets;
         let z = ((b + 1) * frames / buckets).min(frames);
         let mut l = 0.0;
@@ -534,7 +549,7 @@ pub fn peaks_3band(data: &[f32], ch: u16, buckets: usize) -> Vec<[f32; 3]> {
             c += 1.0;
         }
         if c > 0.0 {
-            out[b] = [(l / c).min(1.0), (m / c).min(1.0), (h / c).min(1.0)];
+            *slot = [(l / c).min(1.0), (m / c).min(1.0), (h / c).min(1.0)];
         }
     }
     out
