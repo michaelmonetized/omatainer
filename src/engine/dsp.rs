@@ -1,5 +1,23 @@
 //! Real-time-safe DSP primitives used by the mixer, decks, and instruments.
 
+#[inline]
+fn finite_or(x: f32, fallback: f32) -> f32 {
+    if x.is_finite() {
+        x
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn safe_sr(sr: f32) -> f32 {
+    if sr.is_finite() && sr > 1.0 {
+        sr.clamp(1_000.0, 384_000.0)
+    } else {
+        48_000.0
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct OnePole {
     pub a: f32,
@@ -8,11 +26,18 @@ pub struct OnePole {
 
 impl OnePole {
     pub fn lpf(sr: f32, hz: f32) -> Self {
+        let sr = safe_sr(sr);
+        let hz = finite_or(hz, 1000.0).clamp(0.0, sr * 0.49);
         let a = (-2.0 * std::f32::consts::PI * hz / sr).exp();
         Self { a, z: 0.0 }
     }
     pub fn tick(&mut self, x: f32) -> f32 {
-        self.z = x + self.a * (self.z - x);
+        let x = finite_or(x, 0.0);
+        if !self.z.is_finite() {
+            self.z = 0.0;
+        }
+        let a = finite_or(self.a, 0.0).clamp(0.0, 1.0);
+        self.z = x + a * (self.z - x);
         self.z
     }
 }
@@ -26,11 +51,20 @@ pub struct Svf {
 
 impl Svf {
     pub fn process(&mut self, x: f32, cutoff: f32, res: f32, sr: f32, morph: f32) -> f32 {
+        let x = finite_or(x, 0.0);
+        let sr = safe_sr(sr);
+        let cutoff = finite_or(cutoff, 1000.0).max(1.0);
+        let res = finite_or(res, 0.0).clamp(0.0, 0.95);
+        let morph = finite_or(morph, 0.0).clamp(0.0, 1.0);
+        if !self.ic1eq.is_finite() || !self.ic2eq.is_finite() {
+            self.ic1eq = 0.0;
+            self.ic2eq = 0.0;
+        }
         let f = (std::f32::consts::PI * cutoff / sr)
             .clamp(0.0001, 0.45)
             .tan();
         let g = f;
-        let k = 2.0 - res.clamp(0.0, 0.95) * 1.8;
+        let k = 2.0 - res * 1.8;
         let a1 = 1.0 / (1.0 + g * (g + k));
         let a2 = g * a1;
         let a3 = g * a2;
@@ -72,11 +106,15 @@ impl ThreeBand {
         }
     }
     pub fn tick(&mut self, x: f32) -> f32 {
+        let x = finite_or(x, 0.0);
         let l = self.low.tick(x);
         let h_lp = self.high.tick(x);
         let h = x - h_lp;
         let m = h_lp - l;
-        l * self.low_g + m * self.mid_g + h * self.high_g
+        let lg = finite_or(self.low_g, 0.0);
+        let mg = finite_or(self.mid_g, 0.0);
+        let hg = finite_or(self.high_g, 0.0);
+        l * lg + m * mg + h * hg
     }
 }
 
@@ -100,17 +138,25 @@ impl Delay {
         }
     }
     pub fn tick(&mut self, x: f32) -> f32 {
-        let n = self.buf.len() as f32;
-        let t = self.time_samples.clamp(1.0, n - 2.0);
-        let r = (self.w as f32 - t + n) % n;
-        let i = r as usize;
-        let f = r.fract();
-        let a = self.buf[i];
-        let b = self.buf[(i + 1) % self.buf.len()];
+        let x = finite_or(x, 0.0);
+        let len = self.buf.len();
+        if len < 4 {
+            return x;
+        }
+        let n = len as f32;
+        let t = finite_or(self.time_samples, 1.0).clamp(1.0, n - 2.0);
+        let fb = finite_or(self.fb, 0.0).clamp(-0.98, 0.98);
+        let mix = finite_or(self.mix, 0.0).clamp(0.0, 1.0);
+        let w = self.w % len;
+        let r = (w as f32 - t + n).rem_euclid(n);
+        let i = (r as usize) % len;
+        let f = r.fract().clamp(0.0, 1.0);
+        let a = finite_or(self.buf[i], 0.0);
+        let b = finite_or(self.buf[(i + 1) % len], 0.0);
         let y = a + (b - a) * f;
-        self.buf[self.w] = x + y * self.fb;
-        self.w = (self.w + 1) % self.buf.len();
-        x * (1.0 - self.mix) + y * self.mix
+        self.buf[w] = finite_or(x + y * fb, 0.0);
+        self.w = (w + 1) % len;
+        x * (1.0 - mix) + y * mix
     }
 }
 
@@ -142,12 +188,14 @@ impl Reverb {
         }
     }
     pub fn tick(&mut self, x: f32) -> f32 {
+        let x = finite_or(x, 0.0);
+        let mix = finite_or(self.mix, 0.0).clamp(0.0, 1.0);
         let mut y = 0.0;
         for (i, d) in self.delays.iter_mut().enumerate() {
             let s = if i % 2 == 0 { x } else { -x };
             y += d.tick(s);
         }
-        x * (1.0 - self.mix) + (y * 0.25) * self.mix
+        x * (1.0 - mix) + (y * 0.25) * mix
     }
 }
 
@@ -163,13 +211,18 @@ pub struct Env {
 
 impl Env {
     pub fn adsr(sr: f32, a: f32, d: f32, s: f32, r: f32) -> Self {
+        let sr = safe_sr(sr);
+        let rate_for = |sec: f32| -> f32 {
+            let sec = finite_or(sec, 0.01).clamp(0.0, 60.0);
+            1.0 / (sec * sr).max(1.0)
+        };
         Self {
             level: 0.0,
             stage: 0,
-            att: (1.0 / (a * sr).max(1.0)),
-            dec: (1.0 / (d * sr).max(1.0)),
-            sus: s,
-            rel: (1.0 / (r * sr).max(1.0)),
+            att: rate_for(a),
+            dec: rate_for(d),
+            sus: finite_or(s, 0.5).clamp(0.0, 1.0),
+            rel: rate_for(r),
         }
     }
     pub fn on(&mut self) {
@@ -179,24 +232,45 @@ impl Env {
         self.stage = 4;
     }
     pub fn tick(&mut self) -> f32 {
+        if !self.level.is_finite() {
+            self.level = 0.0;
+        }
+        let att = if self.att.is_finite() && self.att > 0.0 {
+            self.att
+        } else {
+            1.0
+        };
+        let dec = if self.dec.is_finite() && self.dec > 0.0 {
+            self.dec
+        } else {
+            1.0
+        };
+        let rel = if self.rel.is_finite() && self.rel > 0.0 {
+            self.rel
+        } else {
+            1.0
+        };
+        let sus = finite_or(self.sus, 0.0).clamp(0.0, 1.0);
         match self.stage {
             1 => {
-                self.level += self.att;
+                self.level += att;
                 if self.level >= 1.0 {
                     self.level = 1.0;
                     self.stage = 2;
                 }
             }
             2 => {
-                self.level -= self.dec * (1.0 - self.sus);
-                if self.level <= self.sus {
-                    self.level = self.sus;
+                self.level -= dec * (1.0 - sus);
+                if self.level <= sus {
+                    self.level = sus;
                     self.stage = 3;
                 }
             }
-            3 => {}
+            3 => {
+                self.level = self.level.clamp(0.0, 1.0);
+            }
             4 => {
-                self.level -= self.rel;
+                self.level -= rel;
                 if self.level <= 0.0 {
                     self.level = 0.0;
                     self.stage = 0;
@@ -204,7 +278,7 @@ impl Env {
             }
             _ => self.level = 0.0,
         }
-        self.level.max(0.0)
+        self.level.clamp(0.0, 1.0)
     }
     pub fn active(&self) -> bool {
         self.stage != 0
@@ -241,18 +315,28 @@ impl Voice {
         }
     }
     pub fn trig(&mut self, note: u8, vel: f32) {
-        self.note = note;
-        self.vel = vel;
+        self.note = note.min(127);
+        self.vel = finite_or(vel, 0.0).clamp(0.0, 1.0);
         self.env.on();
     }
     pub fn tick(&mut self, sr: f32, cutoff: f32, res_svf: &mut Svf) -> f32 {
-        if !self.env.active() {
+        if !self.env.active() || !sr.is_finite() || sr <= 0.0 {
             return 0.0;
         }
-        let hz = 440.0 * 2f32.powf((self.note as f32 - 69.0) / 12.0);
+        let note = self.note.min(127);
+        let hz = 440.0 * 2f32.powf((note as f32 - 69.0) / 12.0);
         let inc = hz / sr;
-        self.phase = (self.phase + inc) % 1.0;
-        self.phase2 = (self.phase2 + inc * 0.997) % 1.0;
+        if !inc.is_finite() {
+            return 0.0;
+        }
+        if !self.phase.is_finite() {
+            self.phase = 0.0;
+        }
+        if !self.phase2.is_finite() {
+            self.phase2 = 0.0;
+        }
+        self.phase = (self.phase + inc).rem_euclid(1.0);
+        self.phase2 = (self.phase2 + inc * 0.997).rem_euclid(1.0);
         let saw = self.phase * 2.0 - 1.0;
         let sq = if self.phase < 0.5 { 0.7 } else { -0.7 };
         let sine = (self.phase * std::f32::consts::TAU).sin();
@@ -262,8 +346,9 @@ impl Voice {
             _ => sine * 0.6 + (self.phase2 * 2.0 - 1.0) * 0.4,
         };
         let e = self.env.tick();
-        let cf = (cutoff + e * 1800.0).clamp(80.0, sr * 0.42);
-        let y = res_svf.process(osc * e * self.vel, cf, 0.35, sr, 0.0);
+        let max_cf = (sr * 0.42).max(80.0);
+        let cf = finite_or(cutoff + e * 1800.0, 1000.0).clamp(80.0, max_cf);
+        let y = res_svf.process(osc * e * finite_or(self.vel, 0.0), cf, 0.35, sr, 0.0);
         y * 0.35
     }
 }
@@ -287,6 +372,10 @@ impl Poly {
         }
     }
     pub fn note_on(&mut self, note: u8, vel: f32) {
+        if self.voices.is_empty() {
+            return;
+        }
+        let note = note.min(127);
         if let Some(v) = self
             .voices
             .iter_mut()
@@ -299,12 +388,13 @@ impl Poly {
             .voices
             .iter()
             .enumerate()
-            .min_by(|a, b| a.1.env.level.partial_cmp(&b.1.env.level).unwrap())
+            .min_by(|a, b| a.1.env.level.total_cmp(&b.1.env.level))
             .map(|(i, _)| i)
             .unwrap_or(0);
         self.voices[i].trig(note, vel);
     }
     pub fn note_off(&mut self, note: u8) {
+        let note = note.min(127);
         for v in &mut self.voices {
             if v.note == note && v.env.stage != 0 && v.env.stage != 4 {
                 v.env.off();
@@ -342,25 +432,28 @@ impl Sample {
         }
     }
     pub fn at(&self, pos: f64) -> (f32, f32) {
-        if self.data.is_empty() {
+        if self.data.is_empty() || self.ch == 0 || !pos.is_finite() {
             return (0.0, 0.0);
         }
-        let frames = self.frames() as f64;
-        if pos < 0.0 || pos >= frames - 1.0 {
+        let frames = self.frames();
+        if frames < 2 || pos < 0.0 || pos >= (frames - 1) as f64 {
             return (0.0, 0.0);
         }
         let i = pos.floor() as usize;
+        if i + 1 >= frames {
+            return (0.0, 0.0);
+        }
         let f = (pos - i as f64) as f32;
         let ch = self.ch as usize;
         if ch >= 2 {
-            let l0 = self.data[i * ch];
-            let r0 = self.data[i * ch + 1];
-            let l1 = self.data[(i + 1) * ch];
-            let r1 = self.data[(i + 1) * ch + 1];
+            let l0 = finite_or(self.data[i * ch], 0.0);
+            let r0 = finite_or(self.data[i * ch + 1], 0.0);
+            let l1 = finite_or(self.data[(i + 1) * ch], 0.0);
+            let r1 = finite_or(self.data[(i + 1) * ch + 1], 0.0);
             (l0 + (l1 - l0) * f, r0 + (r1 - r0) * f)
         } else {
-            let a = self.data[i];
-            let b = self.data[i + 1];
+            let a = finite_or(self.data[i], 0.0);
+            let b = finite_or(self.data[i + 1], 0.0);
             let y = a + (b - a) * f;
             (y, y)
         }
@@ -369,7 +462,7 @@ impl Sample {
 
 #[allow(dead_code)]
 pub fn db(g: f32) -> f32 {
-    if g <= 0.0001 {
+    if !g.is_finite() || g <= 0.0001 {
         0.0
     } else {
         10f32.powf(g / 20.0)
@@ -378,7 +471,8 @@ pub fn db(g: f32) -> f32 {
 
 pub fn xfader_gains(x: f32, curve: f32) -> (f32, f32) {
     // x 0 = full A, 1 = full B. curve 0 = linear, 1 = fast cut (Serato).
-    let x = x.clamp(0.0, 1.0);
+    let x = finite_or(x, 0.5).clamp(0.0, 1.0);
+    let curve = finite_or(curve, 0.35).clamp(0.0, 1.0);
     let pow = 1.0 + curve * 2.5;
     let a = (1.0 - x).powf(pow);
     let b = x.powf(pow);
@@ -391,27 +485,31 @@ pub fn cubic(p: f32) -> f32 {
 }
 
 pub fn limiter(x: f32) -> f32 {
-    x.tanh()
+    if x.is_finite() {
+        x.tanh()
+    } else {
+        0.0
+    }
 }
 
 #[allow(dead_code)]
 pub fn midi_to_hz(n: u8) -> f32 {
-    440.0 * 2f32.powf((n as f32 - 69.0) / 12.0)
+    440.0 * 2f32.powf((n.min(127) as f32 - 69.0) / 12.0)
 }
 
 pub fn resample_mono(src: &[f32], ratio: f32) -> Vec<f32> {
     if src.is_empty() {
         return Vec::new();
     }
-    let ratio = ratio.clamp(0.25, 4.0);
+    let ratio = finite_or(ratio, 1.0).clamp(0.25, 4.0);
     let n = ((src.len() as f32) / ratio).max(1.0) as usize;
     let mut o = vec![0.0f32; n];
     for (i, s) in o.iter_mut().enumerate() {
         let x = i as f32 * ratio;
         let j = x as usize;
         let f = x.fract();
-        let a = src[j.min(src.len() - 1)];
-        let b = src[(j + 1).min(src.len() - 1)];
+        let a = finite_or(src[j.min(src.len() - 1)], 0.0);
+        let b = finite_or(src[(j + 1).min(src.len() - 1)], 0.0);
         *s = a + (b - a) * f;
     }
     o
@@ -419,6 +517,10 @@ pub fn resample_mono(src: &[f32], ratio: f32) -> Vec<f32> {
 
 /// Render a one-shot drum hit into a mono buffer at `sr`.
 pub fn synth_drum(kind: u8, sr: u32) -> Vec<f32> {
+    if sr == 0 {
+        return Vec::new();
+    }
+    let sr = sr.min(384_000);
     let n = (sr as f32 * 0.55) as usize;
     let mut o = vec![0.0; n];
     match kind {
@@ -535,11 +637,12 @@ pub fn peaks_3band(data: &[f32], ch: u16, buckets: usize) -> Vec<[f32; 3]> {
         let mut h = 0.0;
         let mut c = 0.0;
         for i in a..z {
-            let s = if ch >= 2 {
+            let raw = if ch >= 2 {
                 0.5 * (data[i * ch as usize] + data[i * ch as usize + 1])
             } else {
                 data[i]
             };
+            let s = finite_or(raw, 0.0);
             lp += 0.08 * (s - lp);
             bp += 0.22 * (s - lp - bp);
             let hi = s - lp - bp;
@@ -556,7 +659,7 @@ pub fn peaks_3band(data: &[f32], ch: u16, buckets: usize) -> Vec<[f32; 3]> {
 }
 
 pub fn detect_bpm(data: &[f32], ch: u16, sr: u32) -> f32 {
-    if data.is_empty() || ch == 0 {
+    if data.is_empty() || ch == 0 || sr == 0 {
         return 120.0;
     }
     let hop = 512usize;
@@ -566,11 +669,12 @@ pub fn detect_bpm(data: &[f32], ch: u16, sr: u32) -> f32 {
         let mut e = 0.0;
         let end = (i + hop).min(frames);
         for k in i..end {
-            let s = if ch >= 2 {
+            let raw = if ch >= 2 {
                 0.5 * (data[k * ch as usize] + data[k * ch as usize + 1])
             } else {
                 data[k]
             };
+            let s = finite_or(raw, 0.0);
             e += s * s;
         }
         env.push((e / hop as f32).sqrt());
@@ -588,7 +692,7 @@ pub fn detect_bpm(data: &[f32], ch: u16, sr: u32) -> f32 {
     let mut bpm = 70.0f32;
     while bpm <= 180.0 {
         let period = 60.0 / bpm / hop_t;
-        if period < 2.0 {
+        if !period.is_finite() || period < 2.0 {
             bpm += 0.5;
             continue;
         }
@@ -597,8 +701,10 @@ pub fn detect_bpm(data: &[f32], ch: u16, sr: u32) -> f32 {
         let mut t = period;
         while t < flux.len() as f32 - 1.0 {
             let i = t as usize;
-            acc += flux[i];
-            n += 1.0;
+            if let Some(&v) = flux.get(i) {
+                acc += v;
+                n += 1.0;
+            }
             t += period;
         }
         if n > 0.0 {
@@ -696,4 +802,137 @@ pub fn decode_audio(path: &std::path::Path) -> anyhow::Result<Sample> {
         bpm,
         path: path.to_string_lossy().into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filters_and_delay_stay_finite_on_nan_inf_and_bad_sr() {
+        let mut lp = OnePole::lpf(0.0, f32::NAN);
+        assert!(lp.tick(f32::NAN).is_finite());
+        assert!(lp.tick(f32::INFINITY).is_finite());
+        assert!(lp.tick(0.5).is_finite());
+
+        let mut svf = Svf::default();
+        for &(x, cut, res, sr, morph) in &[
+            (f32::NAN, 1000.0, 0.5, 48000.0, 0.5),
+            (1.0, f32::INFINITY, f32::NAN, 0.0, 9.0),
+            (f32::NEG_INFINITY, -50.0, 5.0, -44100.0, -3.0),
+            (0.25, 800.0, 0.4, 48000.0, 0.5),
+        ] {
+            let y = svf.process(x, cut, res, sr, morph);
+            assert!(y.is_finite(), "svf non-finite output: {y}");
+        }
+
+        let mut tb = ThreeBand::new(0.0);
+        tb.low_g = f32::NAN;
+        tb.mid_g = f32::INFINITY;
+        assert!(tb.tick(f32::NAN).is_finite());
+        assert!(tb.tick(0.5).is_finite());
+
+        let mut delay = Delay::new(16);
+        delay.time_samples = f32::NAN;
+        delay.fb = f32::INFINITY;
+        delay.mix = f32::NAN;
+        for _ in 0..128 {
+            assert!(delay.tick(f32::NAN).is_finite());
+            assert!(delay.tick(0.5).is_finite());
+        }
+
+        let mut rev = Reverb::new();
+        rev.mix = f32::NAN;
+        assert!(rev.tick(f32::INFINITY).is_finite());
+        assert!(rev.tick(0.25).is_finite());
+    }
+
+    #[test]
+    fn env_voice_and_poly_handle_empty_nan_low_sr_and_high_notes() {
+        let mut env = Env::adsr(0.0, f32::INFINITY, f32::NAN, f32::NAN, f32::INFINITY);
+        env.on();
+        for _ in 0..10 {
+            let v = env.tick();
+            assert!(v.is_finite() && (0.0..=1.0).contains(&v));
+        }
+        env.off();
+        for _ in 0..10 {
+            assert!(env.tick().is_finite());
+        }
+
+        // Empty Poly must not panic
+        let mut empty = Poly::new(48000.0, 0, 0);
+        empty.note_on(60, 0.8);
+        empty.note_off(60);
+        assert_eq!(empty.tick(48000.0), 0.0);
+
+        // Poly with NaN voice level must not panic on voice stealing, and note > 127 releases cleanly
+        let mut poly = Poly::new(48000.0, 1, 2);
+        poly.note_on(200, f32::NAN);
+        poly.note_on(201, 0.8);
+        poly.voices[0].env.level = f32::NAN;
+        poly.note_on(202, 0.9);
+        // Low sample rate (sr <= 190) and zero/NaN sr must not panic on clamp(80.0, sr * 0.42)
+        assert!(poly.tick(100.0).is_finite());
+        assert_eq!(poly.tick(0.0), 0.0);
+        assert_eq!(poly.tick(f32::NAN), 0.0);
+        poly.note_off(202);
+        assert!(
+            poly.voices.iter().all(|v| v.note <= 127),
+            "all voice notes must clamp to MIDI 0..=127"
+        );
+        assert!(
+            poly.voices
+                .iter()
+                .filter(|v| v.note == 127)
+                .all(|v| v.env.stage == 0 || v.env.stage == 4),
+            "note_off(>127) must release normalized note 127"
+        );
+    }
+
+    #[test]
+    fn sample_at_and_helpers_handle_nan_zero_channels_and_extreme_sr() {
+        let bad_ch = Sample {
+            name: "bad".into(),
+            sr: 0,
+            ch: 0,
+            data: vec![0.5, 0.25],
+            peaks: std::sync::Arc::new(Vec::new()),
+            bpm: 120.0,
+            path: String::new(),
+        };
+        assert_eq!(bad_ch.at(f64::NAN), (0.0, 0.0));
+        assert_eq!(bad_ch.at(0.0), (0.0, 0.0));
+
+        let nan_data = Sample {
+            name: "nan".into(),
+            sr: 48000,
+            ch: 2,
+            data: vec![f32::NAN, f32::INFINITY, 0.5, -0.5],
+            peaks: std::sync::Arc::new(Vec::new()),
+            bpm: 120.0,
+            path: String::new(),
+        };
+        let (l, r) = nan_data.at(0.5);
+        assert!(l.is_finite() && r.is_finite());
+        assert_eq!(nan_data.at(f64::NAN), (0.0, 0.0));
+        assert_eq!(nan_data.at(-1.0), (0.0, 0.0));
+        assert_eq!(nan_data.at(1.0), (0.0, 0.0));
+
+        let (ga, gb) = xfader_gains(f32::NAN, f32::NEG_INFINITY);
+        assert!(ga.is_finite() && gb.is_finite());
+        assert_eq!(limiter(f32::NAN), 0.0);
+        assert_eq!(limiter(f32::INFINITY), 0.0);
+        assert!(resample_mono(&[0.5, f32::NAN, -0.5], f32::NAN)
+            .iter()
+            .all(|v| v.is_finite()));
+        assert!(synth_drum(0, 0).is_empty());
+        assert!(!synth_drum(0, u32::MAX).is_empty());
+        assert!(peaks_3band(&[f32::NAN, 0.5, f32::INFINITY, -0.5], 2, 4)
+            .iter()
+            .flatten()
+            .all(|v| v.is_finite()));
+        assert_eq!(detect_bpm(&[0.5; 4096], 1, 0), 120.0);
+        assert!(detect_bpm(&[f32::NAN; 8192], 1, 48000).is_finite());
+    }
 }

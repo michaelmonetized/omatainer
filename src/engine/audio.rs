@@ -49,7 +49,13 @@ pub fn start(rt: Arc<Mutex<RtEngine>>) -> anyhow::Result<AudioOut> {
         "no default audio output device (check PipeWire/ALSA with wpctl status or pactl info)",
     )?;
     let cfg = select_output_config(&device)?;
+    if cfg.channels() == 0 {
+        anyhow::bail!("audio output configuration reported 0 channels");
+    }
     let sr = cfg.sample_rate().0;
+    if sr == 0 {
+        anyhow::bail!("audio output configuration reported 0 Hz sample rate");
+    }
     let err_fn = |e| eprintln!("warning: omatainer audio stream error: {e}");
     let stream = match cfg.sample_format() {
         cpal::SampleFormat::F32 => build::<f32>(&device, &cfg.into(), rt.clone(), err_fn)?,
@@ -62,18 +68,19 @@ pub fn start(rt: Arc<Mutex<RtEngine>>) -> anyhow::Result<AudioOut> {
         cpal::SampleFormat::U8 => build::<u8>(&device, &cfg.into(), rt.clone(), err_fn)?,
         other => anyhow::bail!("unsupported audio sample format {other}"),
     };
-    let prev_sr = {
+    let (prev_sr, applied_sr) = {
         let mut e = rt.lock();
         let prev = e.sr.round().max(1.0) as u32;
         e.set_sample_rate(sr);
-        prev
+        let applied = e.sr.round().max(1.0) as u32;
+        (prev, applied)
     };
     if let Err(err) = stream.play().context("failed to start audio output stream") {
         rt.lock().set_sample_rate(prev_sr);
         return Err(err);
     }
     Ok(AudioOut {
-        sr,
+        sr: applied_sr,
         _stream: stream,
     })
 }

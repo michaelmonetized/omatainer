@@ -24,25 +24,29 @@ ROOT_NOTICE_PREFIXES = (
 
 def collect_notice_files(manifest_dir: Path, license_file: str | None) -> list[Path]:
     found: dict[str, Path] = {}
+    if manifest_dir.is_symlink() or not manifest_dir.is_dir():
+        return []
+    manifest_root = manifest_dir.resolve()
 
-    # 1. Explicit license-file declared in Cargo.toml metadata.
-    if license_file:
-        lf = manifest_dir / license_file
+    # 1. Explicit license-file declared in Cargo.toml metadata (must stay inside crate dir).
+    if license_file and not Path(license_file).is_absolute():
+        lf = manifest_root / license_file
         if lf.is_file() and not lf.is_symlink():
-            rel = lf.relative_to(manifest_dir).as_posix()
-            found[rel] = lf
+            lf_resolved = lf.resolve()
+            if lf_resolved.is_relative_to(manifest_root):
+                rel = lf_resolved.relative_to(manifest_root).as_posix()
+                found[rel] = lf_resolved
 
     # 2. Case-insensitive crate-root license/notice files.
-    if manifest_dir.is_dir():
-        for candidate in manifest_dir.iterdir():
-            if candidate.is_symlink() or not candidate.is_file():
-                continue
-            low = candidate.name.lower()
-            if any(low.startswith(prefix) for prefix in ROOT_NOTICE_PREFIXES):
-                found[candidate.name] = candidate
+    for candidate in manifest_root.iterdir():
+        if candidate.is_symlink() or not candidate.is_file():
+            continue
+        low = candidate.name.lower()
+        if any(low.startswith(prefix) for prefix in ROOT_NOTICE_PREFIXES):
+            found[candidate.name] = candidate
 
     # 3. Bundled font license/notice texts (e.g. epaint_default_fonts/fonts/{UFL,OFL,Hack-Regular,emoji*}.txt).
-    fonts_dir = manifest_dir / "fonts"
+    fonts_dir = manifest_root / "fonts"
     if fonts_dir.is_dir() and not fonts_dir.is_symlink():
         for candidate in fonts_dir.iterdir():
             if candidate.is_symlink() or not candidate.is_file():
@@ -50,7 +54,7 @@ def collect_notice_files(manifest_dir: Path, license_file: str | None) -> list[P
             if candidate.suffix.lower() == ".txt" or any(
                 candidate.name.lower().startswith(p) for p in ("ofl", "ufl", "license", "licence", "notice")
             ):
-                rel = candidate.relative_to(manifest_dir).as_posix()
+                rel = candidate.relative_to(manifest_root).as_posix()
                 found[rel] = candidate
 
     return [found[k] for k in sorted(found)]
@@ -79,6 +83,11 @@ def main() -> int:
         help="Pass --offline to cargo metadata",
     )
     args = parser.parse_args()
+
+    out_path = Path(args.output)
+    if out_path.is_symlink() or (out_path.exists() and not out_path.is_file()):
+        sys.stderr.write(f"error: refusing symlink or non-regular output path: {args.output}\n")
+        return 1
 
     cmd = [
         "cargo",
@@ -198,15 +207,16 @@ def main() -> int:
     for pkg in third_party:
         manifest_path = Path(pkg["manifest_path"])
         manifest_dir = manifest_path.parent
+        manifest_root = manifest_dir.resolve() if manifest_dir.is_dir() else manifest_dir
         notice_files = (
-            collect_notice_files(manifest_dir, pkg.get("license_file"))
-            if manifest_dir.is_dir()
+            collect_notice_files(manifest_root, pkg.get("license_file"))
+            if manifest_root.is_dir()
             else []
         )
         if not notice_files:
             continue
         for nf in notice_files:
-            rel = nf.relative_to(manifest_dir).as_posix()
+            rel = nf.relative_to(manifest_root).as_posix()
             if pkg["name"] == "epaint_default_fonts":
                 epaint_collected.add(rel)
             header = f"--- {pkg['name']} {pkg['version']} ({pkg.get('license') or 'see text'}) :: {rel} ---"
@@ -229,7 +239,6 @@ def main() -> int:
             )
             return 1
 
-    out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(lines).rstrip("\n") + "\n", encoding="utf-8")
     return 0

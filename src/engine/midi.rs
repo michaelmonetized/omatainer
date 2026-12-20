@@ -196,7 +196,7 @@ impl MidiHub {
     #[allow(dead_code)]
     pub fn note_led(&self, ch: u8, note: u8, vel: u8) {
         if let Some(out) = self.outs.lock().first_mut() {
-            let _ = out.send(&[0x90 | (ch & 0x0F), note, vel]);
+            let _ = out.send(&[0x90 | (ch & 0x0F), note & 0x7F, vel & 0x7F]);
         }
     }
 }
@@ -210,14 +210,37 @@ fn handle_msg(
     shift: &Arc<Mutex<[bool; 4]>>,
     dev: &str,
 ) {
-    if msg.len() < 2 {
+    if msg.is_empty() {
         return;
     }
     let st = msg[0];
+    if st < 0x80 {
+        return;
+    }
     let kind_hi = st & 0xF0;
+
+    // Handle 1-byte MIDI System Real-Time & System Common messages before requiring
+    // 2+ channel-voice bytes and before MIDI learn capture so clock ticks never hijack learn.
+    if kind_hi == 0xF0 {
+        match st {
+            0xFA => {
+                let _ = cmd.try_send(Command::Play);
+            }
+            0xFC => {
+                let _ = cmd.try_send(Command::Stop);
+            }
+            0xF8 => { /* clock in: optional tap */ }
+            _ => {}
+        }
+        return;
+    }
+
+    if msg.len() < 2 {
+        return;
+    }
     let ch = st & 0x0F;
-    let d1 = msg[1];
-    let d2 = if msg.len() > 2 { msg[2] } else { 0 };
+    let d1 = msg[1] & 0x7F;
+    let d2 = if msg.len() > 2 { msg[2] & 0x7F } else { 0 };
 
     {
         let mut l = log.lock();
@@ -228,28 +251,15 @@ fn handle_msg(
         }
     }
 
-    if let Some(param) = learn.lock().as_ref() {
-        let _ = cmd.send(Command::LearnCapture {
-            param: param.clone(),
+    let learn_param = learn.lock().clone();
+    if let Some(param) = learn_param {
+        let _ = cmd.try_send(Command::LearnCapture {
+            param,
             ch,
             d1,
             d2,
             status: kind_hi,
         });
-        return;
-    }
-
-    if kind_hi == 0xF0 {
-        match st {
-            0xFA => {
-                let _ = cmd.send(Command::Play);
-            }
-            0xFC => {
-                let _ = cmd.send(Command::Stop);
-            }
-            0xF8 => { /* clock in: optional tap */ }
-            _ => {}
-        }
         return;
     }
 
@@ -277,13 +287,13 @@ fn handle_msg(
     // (generic class-compliant keyboards / Akai MPK keys).
     if !matched {
         if kind_hi == 0x90 && d2 > 0 {
-            let _ = cmd.send(Command::LiveNoteOn {
+            let _ = cmd.try_send(Command::LiveNoteOn {
                 ch,
                 note: d1,
                 vel: d2,
             });
         } else if kind_hi == 0x80 || (kind_hi == 0x90 && d2 == 0) {
-            let _ = cmd.send(Command::LiveNoteOff { ch, note: d1 });
+            let _ = cmd.try_send(Command::LiveNoteOff { ch, note: d1 });
         }
     }
 }
@@ -296,18 +306,19 @@ fn dispatch(
     cmd: &crossbeam_channel::Sender<Command>,
     shift: &Arc<Mutex<[bool; 4]>>,
 ) {
+    let d2 = d2 & 0x7F;
     let pressed = status == 0x90 && d2 > 0;
     let rel = match b.kind {
         MsgKind::CcRel => {
             if d2 >= 0x40 {
-                (d2 as i8 - 0x40) as f32
+                (i16::from(d2) - 0x40) as f32
             } else {
-                d2 as i8 as f32
+                f32::from(d2)
             }
         }
         MsgKind::Pitch => {
             let v = if msg.len() >= 3 {
-                (msg[1] as u16) | ((msg[2] as u16) << 7)
+                u16::from(msg[1] & 0x7F) | (u16::from(msg[2] & 0x7F) << 7)
             } else {
                 8192
             };
@@ -319,138 +330,139 @@ fn dispatch(
     match b.action {
         Action::Shift => shift.lock()[deck as usize] = pressed,
         Action::DeckPlay if pressed => {
-            let _ = cmd.send(Command::DeckPlay { deck });
+            let _ = cmd.try_send(Command::DeckPlay { deck });
         }
         Action::DeckCue if pressed => {
-            let _ = cmd.send(Command::DeckCue { deck });
+            let _ = cmd.try_send(Command::DeckCue { deck });
         }
         Action::DeckSync if pressed => {
-            let _ = cmd.send(Command::DeckSync { deck });
+            let _ = cmd.try_send(Command::DeckSync { deck });
         }
         Action::DeckJog => {
-            let _ = cmd.send(Command::DeckJog {
+            let _ = cmd.try_send(Command::DeckJog {
                 deck,
                 delta: rel * 0.35,
             });
         }
         Action::DeckJogTouch => {
-            let _ = cmd.send(Command::DeckTouch { deck, on: pressed });
+            let _ = cmd.try_send(Command::DeckTouch { deck, on: pressed });
         }
         Action::DeckPitch => {
-            let _ = cmd.send(Command::DeckPitch { deck, value: rel });
+            let _ = cmd.try_send(Command::DeckPitch { deck, value: rel });
         }
         Action::DeckGain => {
-            let _ = cmd.send(Command::DeckGain { deck, value: rel });
+            let _ = cmd.try_send(Command::DeckGain { deck, value: rel });
         }
         Action::DeckEqHi => {
-            let _ = cmd.send(Command::DeckEq {
+            let _ = cmd.try_send(Command::DeckEq {
                 deck,
                 band: 2,
                 value: rel,
             });
         }
         Action::DeckEqMid => {
-            let _ = cmd.send(Command::DeckEq {
+            let _ = cmd.try_send(Command::DeckEq {
                 deck,
                 band: 1,
                 value: rel,
             });
         }
         Action::DeckEqLow => {
-            let _ = cmd.send(Command::DeckEq {
+            let _ = cmd.try_send(Command::DeckEq {
                 deck,
                 band: 0,
                 value: rel,
             });
         }
         Action::DeckFilter => {
-            let _ = cmd.send(Command::DeckFilter { deck, value: rel });
+            let _ = cmd.try_send(Command::DeckFilter { deck, value: rel });
         }
         Action::DeckPfl if pressed => {
-            let _ = cmd.send(Command::DeckPfl { deck });
+            let _ = cmd.try_send(Command::DeckPfl { deck });
         }
         Action::DeckHotCue if pressed => {
-            let _ = cmd.send(Command::DeckHotCue {
+            let del = shift.lock()[deck as usize];
+            let _ = cmd.try_send(Command::DeckHotCue {
                 deck,
                 pad: b.extra.min((HOTCUES - 1) as u8),
-                del: shift.lock()[deck as usize],
+                del,
             });
         }
         Action::DeckLoop4 if pressed => {
-            let _ = cmd.send(Command::DeckLoop { deck, beats: 4.0 });
+            let _ = cmd.try_send(Command::DeckLoop { deck, beats: 4.0 });
         }
         Action::DeckLoopIn if pressed => {
-            let _ = cmd.send(Command::DeckLoopIn { deck });
+            let _ = cmd.try_send(Command::DeckLoopIn { deck });
         }
         Action::DeckLoopOut if pressed => {
-            let _ = cmd.send(Command::DeckLoopOut { deck });
+            let _ = cmd.try_send(Command::DeckLoopOut { deck });
         }
         Action::DeckLoad if pressed => {
-            let _ = cmd.send(Command::DeckLoadSelected { deck });
+            let _ = cmd.try_send(Command::DeckLoadSelected { deck });
         }
         Action::DeckVinyl if pressed => {
-            let _ = cmd.send(Command::DeckVinyl { deck });
+            let _ = cmd.try_send(Command::DeckVinyl { deck });
         }
         Action::Xfader => {
-            let _ = cmd.send(Command::Xfader(rel));
+            let _ = cmd.try_send(Command::Xfader(rel));
         }
         Action::Master => {
-            let _ = cmd.send(Command::Master(rel));
+            let _ = cmd.try_send(Command::Master(rel));
         }
         Action::CueMix => {
-            let _ = cmd.send(Command::CueMix(rel));
+            let _ = cmd.try_send(Command::CueMix(rel));
         }
         Action::Browse => {
-            let _ = cmd.send(Command::Browse(rel));
+            let _ = cmd.try_send(Command::Browse(rel));
         }
         Action::LoadA if pressed => {
-            let _ = cmd.send(Command::DeckLoadSelected { deck: 0 });
+            let _ = cmd.try_send(Command::DeckLoadSelected { deck: 0 });
         }
         Action::LoadB if pressed => {
-            let _ = cmd.send(Command::DeckLoadSelected { deck: 1 });
+            let _ = cmd.try_send(Command::DeckLoadSelected { deck: 1 });
         }
         Action::Scene if pressed => {
-            let _ = cmd.send(Command::LaunchScene {
+            let _ = cmd.try_send(Command::LaunchScene {
                 scene: b.extra.min((SCENES - 1) as u8),
             });
         }
         Action::Clip if pressed => {
-            let _ = cmd.send(Command::LaunchClip {
+            let _ = cmd.try_send(Command::LaunchClip {
                 track: b.deck.min((TRACKS - 1) as u8),
                 scene: b.extra.min((SCENES - 1) as u8),
             });
         }
         Action::TrackFader => {
-            let _ = cmd.send(Command::TrackGain {
+            let _ = cmd.try_send(Command::TrackGain {
                 track: b.extra.min((TRACKS - 1) as u8),
                 value: rel,
             });
         }
         Action::TrackMute if pressed => {
-            let _ = cmd.send(Command::Mute {
+            let _ = cmd.try_send(Command::Mute {
                 track: b.extra.min((TRACKS - 1) as u8),
             });
         }
         Action::Play if pressed => {
-            let _ = cmd.send(Command::TogglePlay);
+            let _ = cmd.try_send(Command::TogglePlay);
         }
         Action::Stop if pressed => {
-            let _ = cmd.send(Command::Stop);
+            let _ = cmd.try_send(Command::Stop);
         }
         Action::Record if pressed => {
-            let _ = cmd.send(Command::Record);
+            let _ = cmd.try_send(Command::Record);
         }
         Action::Tap if pressed => {
-            let _ = cmd.send(Command::Tap(Instant::now()));
+            let _ = cmd.try_send(Command::Tap(Instant::now()));
         }
         Action::FxWet => {
-            let _ = cmd.send(Command::FxWet {
+            let _ = cmd.try_send(Command::FxWet {
                 slot: b.extra,
                 value: rel,
             });
         }
         Action::FxSelect if pressed => {
-            let _ = cmd.send(Command::FxSelect { slot: b.extra });
+            let _ = cmd.try_send(Command::FxSelect { slot: b.extra });
         }
         _ => {}
     }
@@ -468,7 +480,7 @@ fn pick_map(maps: &[MidiMap], name: &str) -> MidiMap {
     maps.iter()
         .find(|m| m.name == "Class-compliant MIDI")
         .cloned()
-        .unwrap_or_else(|| maps[0].clone())
+        .unwrap_or_else(class_compliant)
 }
 
 fn nbind(ch: u8, note: u8, action: Action, deck: u8, extra: u8) -> Binding {
@@ -718,5 +730,81 @@ mod tests {
         assert!(map_for("APC Mini mk2").contains("APC Mini"));
         assert!(map_for("Akai APC40 mk2").contains("APC40"));
         assert!(map_for("MPK Mini Plus").contains("Akai"));
+        assert_eq!(pick_map(&[], "Unknown").name, "Class-compliant MIDI");
+    }
+
+    #[test]
+    fn midi_realtime_messages_and_non_status_bytes_handled_safely() {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let learn = Arc::new(Mutex::new(Some("master".to_string())));
+        let shift = Arc::new(Mutex::new([false; 4]));
+        let map = class_compliant();
+
+        // Empty and non-status leading bytes must be ignored (never hijack learn)
+        handle_msg(&[], &map, &tx, &log, &learn, &shift, "test");
+        handle_msg(&[0x40, 0x7F, 0x7F], &map, &tx, &log, &learn, &shift, "test");
+        assert!(rx.try_recv().is_err());
+
+        // 1-byte System Real-Time messages must work even while learn is armed
+        handle_msg(&[0xF8], &map, &tx, &log, &learn, &shift, "test");
+        assert!(rx.try_recv().is_err());
+        handle_msg(&[0xFA], &map, &tx, &log, &learn, &shift, "test");
+        assert!(matches!(rx.try_recv(), Ok(Command::Play)));
+        handle_msg(&[0xFC], &map, &tx, &log, &learn, &shift, "test");
+        assert!(matches!(rx.try_recv(), Ok(Command::Stop)));
+    }
+
+    #[test]
+    fn midi_masks_out_of_range_data_bytes_and_never_deadlocks_when_queue_full() {
+        let (tx, rx) = crossbeam_channel::bounded(4);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let learn = Arc::new(Mutex::new(None));
+        let shift = Arc::new(Mutex::new([false; 4]));
+        let map = pioneer_ddj_fx();
+
+        // High-bit corrupted data bytes in CcRel / Pitch / Note must mask to 7-bit without overflow panic
+        let rel_binding = rbind(0, 0x21, Action::DeckJog, 99, 99);
+        dispatch(&rel_binding, 0xB0, 0x80, &[0xB0, 0x21, 0x80], &tx, &shift);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::DeckJog { deck: 1, delta }) if delta.is_finite()
+        ));
+
+        let pitch_binding = Binding {
+            kind: MsgKind::Pitch,
+            ch: 0,
+            data: 0,
+            action: Action::DeckJog,
+            deck: 0,
+            extra: 0,
+        };
+        dispatch(&pitch_binding, 0xE0, 0xFF, &[0xE0, 0xFF, 0xFF], &tx, &shift);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::DeckJog { deck: 0, delta }) if delta.is_finite() && delta.abs() <= 1.0
+        ));
+
+        // Live note with high bits set masks note & velocity to 0..=127
+        handle_msg(&[0x95, 0xFF, 0xFE], &map, &tx, &log, &learn, &shift, "kb");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::LiveNoteOn {
+                ch: 5,
+                note: 127,
+                vel: 126
+            })
+        ));
+
+        // Fill bounded channel completely, then verify handle_msg + learn + hotcue never block
+        for _ in 0..4 {
+            tx.try_send(Command::Play).unwrap();
+        }
+        *learn.lock() = Some("xfader".into());
+        handle_msg(&[0xB0, 0x07, 0x40], &map, &tx, &log, &learn, &shift, "kb");
+        *learn.lock() = None;
+        handle_msg(&[0x96, 0x00, 0x7F], &map, &tx, &log, &learn, &shift, "ddj");
+        assert!(learn.try_lock().is_some());
+        assert!(shift.try_lock().is_some());
     }
 }

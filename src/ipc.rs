@@ -265,12 +265,22 @@ pub fn current_uid() -> anyhow::Result<u32> {
         .uid())
 }
 
-fn normalize_path(path: &Path) -> PathBuf {
-    path.components().collect()
+fn normalize_abs_no_parent(path: &Path, label: &str) -> anyhow::Result<PathBuf> {
+    if !path.is_absolute() {
+        anyhow::bail!("{label} must be an absolute path: {}", path.display());
+    }
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        if matches!(comp, std::path::Component::ParentDir) {
+            anyhow::bail!("refusing '..' component in {label}: {}", path.display());
+        }
+        out.push(comp.as_os_str());
+    }
+    Ok(out)
 }
 
 pub fn ensure_private_dir(path: &Path, expected_uid: u32) -> anyhow::Result<PathBuf> {
-    let path = normalize_path(path);
+    let path = normalize_abs_no_parent(path, "runtime dir")?;
     match DirBuilder::new().mode(0o700).create(&path) {
         Ok(()) => {}
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
@@ -314,7 +324,7 @@ pub fn resolve_runtime_dir_from(
         return ensure_private_dir(Path::new(dir), uid);
     }
     if let Some(dir) = xdg_rt.filter(|v| !v.is_empty()) {
-        let p = normalize_path(Path::new(dir));
+        let p = normalize_abs_no_parent(Path::new(dir), "XDG_RUNTIME_DIR")?;
         let meta = fs::symlink_metadata(&p)
             .with_context(|| format!("inspect XDG_RUNTIME_DIR {}", p.display()))?;
         if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
@@ -579,15 +589,18 @@ pub enum BoundedLine {
 }
 
 pub fn read_bounded_line(reader: &mut impl BufRead, max_bytes: usize) -> io::Result<BoundedLine> {
-    let mut buf = String::new();
-    let n = reader.take((max_bytes + 1) as u64).read_line(&mut buf)?;
+    let mut bytes = Vec::new();
+    let n = reader
+        .take(max_bytes.saturating_add(1) as u64)
+        .read_until(b'\n', &mut bytes)?;
     if n == 0 {
         return Ok(BoundedLine::Eof);
     }
-    if buf.len() > max_bytes || (buf.len() == max_bytes && !buf.ends_with('\n')) {
+    if bytes.len() > max_bytes || (bytes.len() == max_bytes && !bytes.ends_with(b"\n")) {
         return Ok(BoundedLine::TooLong);
     }
-    Ok(BoundedLine::Line(buf))
+    let line = String::from_utf8(bytes).map_err(|e| io::Error::new(ErrorKind::InvalidData, e))?;
+    Ok(BoundedLine::Line(line))
 }
 
 fn err_json(msg: &str) -> String {
@@ -657,7 +670,7 @@ pub fn handle_ipc_line(line: &str, dispatch: &IpcDispatch) -> String {
         "fxAdd" => {
             let idx = match obj.get("kind") {
                 Some(serde_json::Value::Number(n)) => match n.as_u64() {
-                    Some(i) if (i as usize) < FxId::all().len() => i as u8,
+                    Some(i) if i < FxId::all().len() as u64 => i as u8,
                     _ => {
                         return err_json(&format!(
                             "field 'kind' out of range (expected 0..{})",
@@ -690,23 +703,36 @@ pub fn handle_client_stream(stream: UnixStream, dispatch: &IpcDispatch) -> anyho
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut writer = stream;
     loop {
-        match read_bounded_line(&mut reader, MAX_LINE_BYTES)? {
-            BoundedLine::Eof => break,
-            BoundedLine::TooLong => {
+        match read_bounded_line(&mut reader, MAX_LINE_BYTES) {
+            Ok(BoundedLine::Eof) => break,
+            Ok(BoundedLine::TooLong) => {
                 let _ = writeln!(writer, "{}", err_json("request exceeds 8192 byte limit"));
+                let _ = writer.flush();
                 break;
             }
-            BoundedLine::Line(line) => {
+            Ok(BoundedLine::Line(line)) => {
                 let out = handle_ipc_line(&line, dispatch);
                 writeln!(writer, "{out}")?;
                 writer.flush()?;
             }
+            Err(e) if e.kind() == ErrorKind::InvalidData => {
+                let _ = writeln!(writer, "{}", err_json("invalid UTF-8 request"));
+                let _ = writer.flush();
+                break;
+            }
+            Err(e) => return Err(e.into()),
         }
     }
     Ok(())
 }
 
 pub fn send_op_at(sock: &Path, payload: &str) -> anyhow::Result<String> {
+    if payload.contains(['\n', '\r']) {
+        anyhow::bail!("IPC payload must not contain CR/LF characters");
+    }
+    if payload.len() >= MAX_LINE_BYTES {
+        anyhow::bail!("IPC payload exceeds {} byte limit", MAX_LINE_BYTES - 1);
+    }
     let mut stream = UnixStream::connect(sock).context("omatainer is not running")?;
     stream.set_read_timeout(Some(IO_TIMEOUT))?;
     stream.set_write_timeout(Some(IO_TIMEOUT))?;
@@ -854,12 +880,14 @@ mod tests {
     }
 
     fn unique_temp_dir(tag: &str) -> PathBuf {
+        static COUNTER: AtomicUsize = AtomicUsize::new(0);
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let p = std::env::temp_dir().join(format!(
-            "omatainer-test-{tag}-{}-{nanos}",
+            "omatainer-test-{tag}-{}-{seq}-{nanos}",
             std::process::id()
         ));
         fs::create_dir_all(&p).unwrap();
@@ -1161,6 +1189,82 @@ mod tests {
             StartIpcResult::AlreadyRunning => panic!("expected stale socket recovery"),
         };
         drop(guard);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ipc_framing_handles_multibyte_utf8_overflow_invalid_utf8_and_bad_json_types() {
+        // Multi-byte UTF-8 line straddling MAX_LINE_BYTES must return TooLong, not InvalidData
+        let mut multibyte = "é".repeat((MAX_LINE_BYTES / 2) + 4);
+        multibyte.push('\n');
+        let mut cursor = io::Cursor::new(multibyte.as_bytes());
+        assert_eq!(
+            read_bounded_line(&mut cursor, MAX_LINE_BYTES).unwrap(),
+            BoundedLine::TooLong
+        );
+
+        // Invalid UTF-8 bytes sent over client stream must yield clean JSON error and close
+        let (d, _rx) = test_dispatch();
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let d_c = d.clone();
+        let t = std::thread::spawn(move || handle_client_stream(server, &d_c));
+        client.write_all(b"\xff\xfe\n").unwrap();
+        client.flush().unwrap();
+        let mut reader = BufReader::new(client);
+        let mut resp = String::new();
+        reader.read_line(&mut resp).unwrap();
+        let v: serde_json::Value = serde_json::from_str(resp.trim()).unwrap();
+        assert_eq!(v["ok"], false);
+        assert!(v["error"].as_str().unwrap().contains("UTF-8"));
+        let mut extra = String::new();
+        assert_eq!(reader.read_line(&mut extra).unwrap(), 0);
+        t.join().unwrap().unwrap();
+
+        // Empty/whitespace and bad JSON types (float/null/bool/u64::MAX) fail cleanly
+        for req in [
+            "",
+            "   ",
+            r#"{"op":"scene","n":0.0}"#,
+            r#"{"op":"scene","n":null}"#,
+            r#"{"op":"deckPlay","deck":true}"#,
+            r#"{"op":"fxAdd","kind":18446744073709551615}"#,
+            r#"{"op":"fxAdd","kind":4294967296}"#,
+            r#"{"op":"fxAdd","kind":0.5}"#,
+        ] {
+            let out = handle_ipc_line(req, &d);
+            let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(parsed["ok"], false, "expected ok:false for {req}");
+        }
+    }
+
+    #[test]
+    fn runtime_dir_rejects_relative_and_parent_traversal_and_send_op_guards_payload() {
+        let uid = current_uid().unwrap();
+        let base = unique_temp_dir("pathguard");
+
+        assert!(
+            resolve_runtime_dir_from(Some(OsStr::new("relative/rt")), None, &base, uid).is_err()
+        );
+        assert!(
+            resolve_runtime_dir_from(None, Some(OsStr::new("relative/xdg")), &base, uid).is_err()
+        );
+        let dotdot = base.join("a/../b");
+        assert!(resolve_runtime_dir_from(Some(dotdot.as_os_str()), None, &base, uid).is_err());
+        assert!(resolve_runtime_dir_from(None, Some(dotdot.as_os_str()), &base, uid).is_err());
+
+        // Default `ctl` with no op resolves to status
+        assert_eq!(
+            parse_ctl(&[]),
+            Ok(CliAction::CtlSend(r#"{"op":"status"}"#.into()))
+        );
+
+        // send_op_at rejects newline smuggling and >= MAX_LINE_BYTES payloads before connecting
+        let fake_sock = base.join("nope.sock");
+        assert!(send_op_at(&fake_sock, "{\"op\":\"status\"}\n{\"op\":\"play\"}").is_err());
+        assert!(send_op_at(&fake_sock, "{\"op\":\"status\"}\r").is_err());
+        let exact_max = "x".repeat(MAX_LINE_BYTES);
+        assert!(send_op_at(&fake_sock, &exact_max).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }

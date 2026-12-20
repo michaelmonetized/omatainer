@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Local CI verification suite for Omatainer (michaelmonetized/omatainer).
-# Headless, OOM-safe (5 GB RAM / zram), fail-closed (zero GitHub Actions).
+# Headless, OOM-safe (5 GB RAM / zram), R2 fail-closed (zero GitHub Actions).
 #
 # Recommended invocation (handles /tmp/fleet-ci-heavy.lock, RAM/swap guard,
 # cgroup v2 ceiling, and logging):
@@ -11,18 +11,16 @@
 #   flock -o -w 600 /tmp/fleet-ci-heavy.lock nice -n 10 bash scripts/ci-local.sh
 set -euo pipefail
 
-unset CDPATH GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR \
-  GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_PREFIX \
+unset CDPATH BASH_ENV ENV \
   DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS \
-  HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK \
-  PYTHONPATH PYTHONSTARTUP PYTHONUSERBASE
+  HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
 
-# Scrub any ambient OMATAINER_* overrides so tests never inherit host runtime
-# sockets, version pins, or stale desktop session state.
-for _oma_var in "${!OMATAINER_@}"; do
-  unset "$_oma_var"
+# Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, and OMATAINER_*
+# overrides so builds, tests, and secret scans never inherit host state.
+for _ci_var in "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" "${!OMATAINER_@}"; do
+  unset "$_ci_var"
 done
-unset _oma_var
+unset _ci_var
 
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -30,26 +28,38 @@ usage() {
   cat <<'USAGE'
 Usage: scripts/ci-local.sh [options]
 
-Run Omatainer's headless, OOM-safe, fail-closed local CI verification suite:
+Run Omatainer's headless, OOM-safe, R2 fail-closed local CI verification suite:
+  0. Fail-fast gitleaks override preflight & git repo inspection
   1. Shell syntax checks (bash -n) on install.sh and scripts/*.sh
   2. Python syntax checks (py_compile) on scripts/*.py (isolated pycache)
   3. Release integrity & policy hygiene (scripts/check-release-integrity.py)
   4. cargo fmt --all -- --check
-  5. cargo clippy --locked --all-targets -- -D warnings
+  5. cargo clippy --locked --all-targets (-- -D warnings by default / under --strict)
   6. cargo test --locked (compile on disk-backed TMPDIR; run with SUN_LEN-safe TMPDIR)
   7. cargo build --locked
   8. Sandboxed installer & release-helper test suite (scripts/test-install.sh)
-  9. Fail-closed gitleaks override check + secret scan (HEAD history, staged, working tree)
+  9. Offline release script unit tests (scripts/test-release-scripts.py)
+ 10. Offline R2 CI regression suite (scripts/test-ci-local.sh)
+ 11. Post-build gitleaks override check + secret scan (staged, HEAD, unpushed, working tree / non-git)
 
 Options:
-  --frozen        Pass --frozen (--locked --offline) to Cargo
-  -h, --help      Show this help and exit
+  --strict           Enforce strict mode (forbids --skip-gitleaks / FLEET_CI_SKIP_GITLEAKS=1
+                     and forces `-D warnings` on cargo clippy)
+  --skip-gitleaks    Skip gitleaks override checks and secret scan (forbidden under
+                     --strict / FLEET_CI_STRICT=1 / FLEET_CI_REQUIRE_GITLEAKS=1)
+  --frozen           Pass --frozen (--locked --offline) to Cargo
+  -h, --help         Show this help and exit
 
 Environment overrides (pass through fleet-ci/run-ci.sh):
-  FLEET_CI_REPO_DIR         Override target repository root (non-symlink)
-  FLEET_CI_CARGO_OFFLINE=1  Equivalent to --frozen
-  CARGO_BUILD_JOBS          Parallel Cargo jobs (default: 2 if >=2560MB avail, else 1)
-  RUST_TEST_THREADS         Parallel test threads (default: 2)
+  FLEET_CI_REPO_DIR              Override target repository root (non-symlink)
+  FLEET_CI_STRICT=1              Equivalent to --strict (0|1)
+  FLEET_CI_SKIP_GITLEAKS=1       Equivalent to --skip-gitleaks (0|1; forbidden in strict mode)
+  FLEET_CI_REQUIRE_GITLEAKS=1    Forbid skipping gitleaks even outside --strict (0|1)
+  FLEET_CI_CLIPPY_DENY_WARNINGS  Pass `-D warnings` to clippy (0|1; default: 1; forced 1 under --strict)
+  FLEET_CI_CARGO_OFFLINE=1       Equivalent to --frozen (0|1)
+  FLEET_CI_TEMP_CLONE=1          Disable Cargo incremental compilation on disposable clones (0|1)
+  CARGO_BUILD_JOBS               Parallel Cargo jobs (default: 2 if >=2560MB avail, else 1)
+  RUST_TEST_THREADS              Parallel test threads (default: 2)
 USAGE
 }
 
@@ -63,29 +73,51 @@ die_usage() {
   exit 2
 }
 
+warn() {
+  printf 'WARN [ci-local]: %s\n' "$*" >&2
+}
+
+parse_bool_env() {
+  local name="$1" raw="${2:-}" default_val="$3" out_var="$4"
+  case "$raw" in
+    "") printf -v "$out_var" '%s' "$default_val" ;;
+    0) printf -v "$out_var" '%s' "0" ;;
+    1) printf -v "$out_var" '%s' "1" ;;
+    *) die "$name must be 0 or 1 (got '$raw')" ;;
+  esac
+}
+
 require_pos_int() {
   local name="$1" val="$2"
   [[ "$val" =~ ^[1-9][0-9]*$ ]] || die "$name must be a positive integer (got '$val')"
 }
 
 bootstrap_path() {
-  local new_path="" entry
-  local -a preferred=(
-    "$HOME/.local/bin"
-    "$HOME/.vite-plus/bin"
-    "$HOME/.bun/bin"
-    "$HOME/.cargo/bin"
-    "$HOME/.local/share/pnpm"
-    "$HOME/.local/share/mise/shims"
-  )
-  for entry in "${preferred[@]}"; do
-    if [[ -d "$entry" ]]; then
-      case ":${new_path}:" in
-        *":$entry:"*) ;;
-        *) new_path="${new_path:+$new_path:}$entry" ;;
-      esac
-    fi
+  local new_path="" entry home_clean="${HOME:-}"
+  while [[ "$home_clean" != "/" && "$home_clean" == */ ]]; do
+    home_clean="${home_clean%/}"
   done
+  local -a preferred=()
+  if [[ -n "$home_clean" && "$home_clean" != "/" && ! -L "$home_clean" && -d "$home_clean" ]]; then
+    preferred=(
+      "$home_clean/.local/bin"
+      "$home_clean/.vite-plus/bin"
+      "$home_clean/.bun/bin"
+      "$home_clean/.cargo/bin"
+      "$home_clean/.local/share/pnpm"
+      "$home_clean/.local/share/mise/shims"
+    )
+  fi
+  if (( ${#preferred[@]} > 0 )); then
+    for entry in "${preferred[@]}"; do
+      if [[ -d "$entry" ]]; then
+        case ":${new_path}:" in
+          *":$entry:"*) ;;
+          *) new_path="${new_path:+$new_path:}$entry" ;;
+        esac
+      fi
+    done
+  fi
   local -a old_entries=()
   IFS=':' read -r -a old_entries <<< "${PATH:-}"
   for entry in "${old_entries[@]}"; do
@@ -107,155 +139,51 @@ mem_field_mb() {
   fi
 }
 
-CARGO_OFFLINE=0
-case "${FLEET_CI_CARGO_OFFLINE:-0}" in
-  0) CARGO_OFFLINE=0 ;;
-  1) CARGO_OFFLINE=1 ;;
-  *) die "FLEET_CI_CARGO_OFFLINE must be 0 or 1 (got '${FLEET_CI_CARGO_OFFLINE}')" ;;
-esac
-
+# Parse CLI args before validating ambient env vars so --help always exits 0.
+CLI_STRICT=0
+CLI_SKIP_GITLEAKS=0
+CLI_FROZEN=0
 while (( $# > 0 )); do
   case "$1" in
-    --frozen) CARGO_OFFLINE=1; shift ;;
+    --strict) CLI_STRICT=1; shift ;;
+    --skip-gitleaks) CLI_SKIP_GITLEAKS=1; shift ;;
+    --frozen) CLI_FROZEN=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die_usage "Unknown option: $1 (use --help for usage)" ;;
   esac
 done
 
-[[ -n "${HOME:-}" && -d "$HOME" ]] || die "HOME must be an existing directory"
-CANON_HOME="$(realpath -e -- "$HOME")"
+env_strict=0
+env_skip_gitleaks=0
+env_require_gitleaks=0
+env_cargo_offline=0
+env_temp_clone=0
+env_clippy_deny_warnings=1
 
-bootstrap_path
+parse_bool_env "FLEET_CI_STRICT" "${FLEET_CI_STRICT:-}" 0 env_strict
+parse_bool_env "FLEET_CI_SKIP_GITLEAKS" "${FLEET_CI_SKIP_GITLEAKS:-}" 0 env_skip_gitleaks
+parse_bool_env "FLEET_CI_REQUIRE_GITLEAKS" "${FLEET_CI_REQUIRE_GITLEAKS:-}" 0 env_require_gitleaks
+parse_bool_env "FLEET_CI_CARGO_OFFLINE" "${FLEET_CI_CARGO_OFFLINE:-}" 0 env_cargo_offline
+parse_bool_env "FLEET_CI_TEMP_CLONE" "${FLEET_CI_TEMP_CLONE:-}" 0 env_temp_clone
+parse_bool_env "FLEET_CI_CLIPPY_DENY_WARNINGS" "${FLEET_CI_CLIPPY_DENY_WARNINGS:-}" 1 env_clippy_deny_warnings
 
-SCRIPT_SOURCE="${BASH_SOURCE[0]}"
-[[ -f "$SCRIPT_SOURCE" && ! -L "$SCRIPT_SOURCE" ]] || die "Refusing missing or symlinked script path: $SCRIPT_SOURCE"
-SCRIPT_PARENT="$(dirname -- "$SCRIPT_SOURCE")"
-[[ -d "$SCRIPT_PARENT" && ! -L "$SCRIPT_PARENT" ]] || die "Refusing symlinked script directory: $SCRIPT_PARENT"
-SCRIPT_DIR="$(CDPATH= cd -- "$SCRIPT_PARENT" && pwd -P)"
+STRICT=0
+SKIP_GITLEAKS=0
+REQUIRE_GITLEAKS=0
+CARGO_OFFLINE=0
+CLIPPY_DENY_WARNINGS="$env_clippy_deny_warnings"
 
-if [[ -n "${FLEET_CI_REPO_DIR:-}" ]]; then
-  repo_arg="$FLEET_CI_REPO_DIR"
-  while [[ "$repo_arg" != "/" && "$repo_arg" == */ ]]; do
-    repo_arg="${repo_arg%/}"
-  done
-  [[ -d "$repo_arg" && ! -L "$repo_arg" ]] \
-    || die "FLEET_CI_REPO_DIR must be an existing non-symlink directory: $FLEET_CI_REPO_DIR"
-  REPO_DIR="$(realpath -e -- "$repo_arg")"
-else
-  REPO_DIR="$(realpath -e -- "$SCRIPT_DIR/..")"
+if (( CLI_STRICT == 1 || env_strict == 1 )); then STRICT=1; fi
+if (( CLI_SKIP_GITLEAKS == 1 || env_skip_gitleaks == 1 )); then SKIP_GITLEAKS=1; fi
+if (( STRICT == 1 || env_require_gitleaks == 1 )); then REQUIRE_GITLEAKS=1; fi
+if (( CLI_FROZEN == 1 || env_cargo_offline == 1 )); then CARGO_OFFLINE=1; fi
+if (( STRICT == 1 )); then CLIPPY_DENY_WARNINGS=1; fi
+
+if (( SKIP_GITLEAKS == 1 && (STRICT == 1 || REQUIRE_GITLEAKS == 1) )); then
+  die "Refusing --skip-gitleaks / FLEET_CI_SKIP_GITLEAKS=1 when strict mode (--strict / FLEET_CI_STRICT=1) or FLEET_CI_REQUIRE_GITLEAKS=1 is active"
 fi
 
-cd -- "$REPO_DIR"
-[[ -f Cargo.toml && ! -L Cargo.toml ]] || die "Cargo.toml missing or symlink in $REPO_DIR"
-
-# Fail-fast required tools (all native build, installer test, and secret-scan tools fail closed)
-for tool in bash cargo git python3 cc pkg-config gitleaks sha256sum tar gzip; do
-  command -v "$tool" >/dev/null 2>&1 || die "Required tool not found on PATH: $tool"
-done
-cargo fmt --version >/dev/null 2>&1 || die "rustfmt component not available (cargo fmt --version failed)"
-cargo clippy --version >/dev/null 2>&1 || die "clippy component not available (cargo clippy --version failed)"
-
-# Disk-backed TMPDIR strictly inside canonical $HOME (avoid RAM-backed /tmp tmpfs
-# for builds and staging).
-
-CI_TMPDIR=""
-CI_WORK=""
-TEST_TMPDIR=""
-CLEANUP_DONE=0
-cleanup() {
-  local rc=$?
-  if (( CLEANUP_DONE == 1 )); then
-    return "$rc"
-  fi
-  CLEANUP_DONE=1
-  set +e
-  if [[ -n "${TEST_TMPDIR:-}" && -d "$TEST_TMPDIR" ]]; then
-    rm -rf -- "$TEST_TMPDIR"
-  fi
-  if [[ -n "${CI_WORK:-}" && -d "$CI_WORK" ]]; then
-    rm -rf -- "$CI_WORK"
-  fi
-  if [[ -n "${CI_TMPDIR:-}" && -d "$CI_TMPDIR" ]]; then
-    rm -rf -- "$CI_TMPDIR"
-  fi
-  return "$rc"
-}
-on_signal() {
-  local sig_rc="$1"
-  trap - INT TERM HUP
-  cleanup
-  exit "$sig_rc"
-}
-trap cleanup EXIT
-trap 'on_signal 130' INT
-trap 'on_signal 143' TERM
-trap 'on_signal 129' HUP
-
-use_caller_tmp=0
-if [[ -n "${TMPDIR:-}" ]]; then
-  tmp_arg="$TMPDIR"
-  while [[ "$tmp_arg" != "/" && "$tmp_arg" == */ ]]; do
-    tmp_arg="${tmp_arg%/}"
-  done
-  if [[ -d "$tmp_arg" && ! -L "$tmp_arg" ]]; then
-    canon_tmp="$(realpath -e -- "$tmp_arg")"
-    if [[ "$canon_tmp" == "$CANON_HOME/"* ]]; then
-      export TMPDIR="$canon_tmp"
-      use_caller_tmp=1
-    fi
-  fi
-fi
-if (( use_caller_tmp == 0 )); then
-  [[ ! -L "$CANON_HOME/.cache" ]] || die "Refusing symlink cache directory: $CANON_HOME/.cache"
-  mkdir -p "$CANON_HOME/.cache"
-  old_umask="$(umask)"
-  umask 077
-  CI_TMPDIR="$(mktemp -d "$CANON_HOME/.cache/omatainer-ci.XXXXXX")"
-  umask "$old_umask"
-  export TMPDIR="$CI_TMPDIR"
-fi
-export TMP="$TMPDIR"
-export TEMP="$TMPDIR"
-
-old_umask="$(umask)"
-umask 077
-CI_WORK="$(mktemp -d "$TMPDIR/omatainer-work.XXXXXX")"
-mkdir -p -m 700 -- \
-  "$CI_WORK/tmp" \
-  "$CI_WORK/wt-scan" \
-  "$CI_WORK/pycache" \
-  "$CI_WORK/xdg/cache" \
-  "$CI_WORK/xdg/state" \
-  "$CI_WORK/xdg/config" \
-  "$CI_WORK/xdg/data" \
-  "$CI_WORK/xdg/runtime"
-EMPTY_IGNORE="$CI_WORK/empty.gitleaksignore"
-: > "$EMPTY_IGNORE"
-
-# Keep Unix-domain socket paths in src/ipc.rs unit tests well under Linux's
-# 108-byte SUN_LEN limit (~67 bytes appended after TMPDIR). Prefer a short
-# disk-backed dir under $CANON_HOME/.cache when <=32 bytes; otherwise fall back
-# to a private 0700 dir under /tmp (17 bytes) that is removed on exit.
-canon_home_bytes="$(LC_ALL=C printf '%s' "$CANON_HOME" | wc -c)"
-if (( canon_home_bytes + 17 <= 32 )) && [[ ! -L "$CANON_HOME/.cache" ]]; then
-  mkdir -p "$CANON_HOME/.cache"
-  TEST_TMPDIR="$(mktemp -d "$CANON_HOME/.cache/ot.XXXXXX")"
-else
-  TEST_TMPDIR="$(mktemp -d /tmp/oma-t.XXXXXX)"
-fi
-umask "$old_umask"
-
-# Isolate XDG directories so CI never mutates host ~/.config, ~/.local,
-# ~/.cache/omatainer, or live /run/user/$UID sockets.
-export XDG_CACHE_HOME="$CI_WORK/xdg/cache"
-export XDG_STATE_HOME="$CI_WORK/xdg/state"
-export XDG_CONFIG_HOME="$CI_WORK/xdg/config"
-export XDG_DATA_HOME="$CI_WORK/xdg/data"
-export XDG_RUNTIME_DIR="$CI_WORK/xdg/runtime"
-
-# 5 GB RAM / zram-safe Cargo defaults. Never inject custom RUSTFLAGS so existing
-# warm target/ caches stay valid.
-export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-never}"
+# Validate integer resource overrides early before creating temporary directories.
 export RUST_TEST_THREADS="${RUST_TEST_THREADS:-2}"
 require_pos_int "RUST_TEST_THREADS" "$RUST_TEST_THREADS"
 
@@ -271,14 +199,216 @@ else
 fi
 export CARGO_BUILD_JOBS
 
-if [[ "${FLEET_CI_TEMP_CLONE:-0}" == "1" && -z "${CARGO_INCREMENTAL:-}" ]]; then
-  export CARGO_INCREMENTAL=0
+# Unified cleanup traps initialized before creating any temporary directories.
+CI_TMPDIR=""
+CI_WORK=""
+TEST_TMPDIR=""
+CLEANUP_DONE=0
+safe_rm_dir() {
+  local d="$1"
+  if [[ -n "$d" && "$d" == /* && "$d" != "/" && ! -L "$d" && -d "$d" ]]; then
+    find "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
+    rm -rf -- "$d"
+  fi
+}
+cleanup() {
+  local rc=$?
+  if (( CLEANUP_DONE == 1 )); then
+    return "$rc"
+  fi
+  CLEANUP_DONE=1
+  set +e
+  safe_rm_dir "${TEST_TMPDIR:-}"
+  safe_rm_dir "${CI_WORK:-}"
+  safe_rm_dir "${CI_TMPDIR:-}"
+  return "$rc"
+}
+on_signal() {
+  local sig_rc="$1"
+  trap - INT TERM HUP
+  cleanup
+  exit "$sig_rc"
+}
+trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
+
+bootstrap_path
+
+command -v python3 >/dev/null 2>&1 || die "Required tool not found on PATH: python3"
+
+# Validate directory paths via Python (trailing-slash, newline, and ancestor-symlink safe).
+# mode=tmpdir: absolute, non-'/', no '..', zero symlink components anywhere, existing dir.
+# mode=absdir: absolute, non-'/', no '..', non-symlink existing dir, canonical != '/'.
+# mode=dir:    non-empty, non-'/', target non-symlink existing dir, canonical != '/'.
+validate_dir_py() {
+  local mode="$1" raw="$2" label="$3"
+  python3 -I -B - "$mode" "$raw" "$label" <<'PY'
+import os
+import stat
+import sys
+
+mode, raw, label = sys.argv[1], sys.argv[2], sys.argv[3]
+if not raw:
+    sys.stderr.write(f"ERROR [ci-local]: {label} is empty\n")
+    sys.exit(1)
+if "\n" in raw or "\r" in raw:
+    sys.stderr.write(f"ERROR [ci-local]: refusing newline in {label}\n")
+    sys.exit(1)
+
+trimmed = raw.rstrip("/") or "/"
+if trimmed == "/":
+    sys.stderr.write(f"ERROR [ci-local]: refusing root directory as {label}\n")
+    sys.exit(1)
+
+if mode == "tmpdir":
+    if not os.path.isabs(trimmed):
+        sys.stderr.write(f"ERROR [ci-local]: {label} must be an absolute path: {raw}\n")
+        sys.exit(1)
+    parts = [p for p in trimmed.split("/") if p]
+    if ".." in parts:
+        sys.stderr.write(f"ERROR [ci-local]: refusing '..' component in {label}: {raw}\n")
+        sys.exit(1)
+    cur = ""
+    st = None
+    for part in parts:
+        cur = f"{cur}/{part}"
+        try:
+            st = os.lstat(cur)
+        except OSError as exc:
+            sys.stderr.write(f"ERROR [ci-local]: {label} path inaccessible ({cur}): {exc}\n")
+            sys.exit(1)
+        if stat.S_ISLNK(st.st_mode):
+            sys.stderr.write(f"ERROR [ci-local]: refusing symlinked {label} or symlink component: {raw} ({cur})\n")
+            sys.exit(1)
+    if st is None or not stat.S_ISDIR(st.st_mode):
+        sys.stderr.write(f"ERROR [ci-local]: {label} is not a directory: {raw}\n")
+        sys.exit(1)
+    canon = os.path.realpath(trimmed, strict=True)
+    norm = os.path.normpath(trimmed)
+    if canon != norm or canon == "/":
+        sys.stderr.write(f"ERROR [ci-local]: refusing {label} resolving through symlink or root: {raw} -> {canon}\n")
+        sys.exit(1)
+    sys.stdout.write(canon)
+elif mode in ("absdir", "dir"):
+    if mode == "absdir":
+        if not os.path.isabs(trimmed):
+            sys.stderr.write(f"ERROR [ci-local]: {label} must be an absolute path: {raw}\n")
+            sys.exit(1)
+        if ".." in [p for p in trimmed.split("/") if p]:
+            sys.stderr.write(f"ERROR [ci-local]: refusing '..' component in {label}: {raw}\n")
+            sys.exit(1)
+    try:
+        st = os.lstat(trimmed)
+    except OSError as exc:
+        sys.stderr.write(f"ERROR [ci-local]: {label} does not exist: {raw} ({exc})\n")
+        sys.exit(1)
+    if stat.S_ISLNK(st.st_mode):
+        sys.stderr.write(f"ERROR [ci-local]: refusing symlink {label}: {raw}\n")
+        sys.exit(1)
+    if not stat.S_ISDIR(st.st_mode):
+        sys.stderr.write(f"ERROR [ci-local]: {label} is not a directory: {raw}\n")
+        sys.exit(1)
+    canon = os.path.realpath(trimmed, strict=True)
+    if canon == "/":
+        sys.stderr.write(f"ERROR [ci-local]: refusing root directory as {label}\n")
+        sys.exit(1)
+    sys.stdout.write(canon)
+else:
+    sys.stderr.write(f"ERROR [ci-local]: unknown validation mode: {mode}\n")
+    sys.exit(1)
+PY
+}
+
+CANON_HOME="$(validate_dir_py absdir "${HOME:-}" "HOME")"
+
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+[[ -f "$SCRIPT_SOURCE" && ! -L "$SCRIPT_SOURCE" ]] || die "Refusing missing or symlinked script path: $SCRIPT_SOURCE"
+SCRIPT_PARENT="$(dirname -- "$SCRIPT_SOURCE")"
+SCRIPT_DIR="$(validate_dir_py dir "$SCRIPT_PARENT" "script directory")"
+SCRIPT_REPO_DIR="$(validate_dir_py dir "$SCRIPT_DIR/.." "script repository directory")"
+
+if [[ -n "${FLEET_CI_REPO_DIR:-}" ]]; then
+  REPO_DIR="$(validate_dir_py dir "$FLEET_CI_REPO_DIR" "FLEET_CI_REPO_DIR")"
+else
+  REPO_DIR="$SCRIPT_REPO_DIR"
 fi
 
-declare -a cargo_lock_args=(--locked)
-if (( CARGO_OFFLINE == 1 )); then
-  cargo_lock_args=(--frozen)
+if [[ "${_OMATAINER_CI_ACTIVE_REPO:-}" == "$REPO_DIR" ]]; then
+  die "Refusing nested recursive invocation on $REPO_DIR"
 fi
+export _OMATAINER_CI_ACTIVE_REPO="$REPO_DIR"
+
+# Validate caller TMPDIR BEFORE changing directory. Fail closed on invalid,
+# symlinked, ancestor-symlinked, relative, '..', '/', or in-repo TMPDIR.
+# Adopt caller TMPDIR directly (without deleting it on exit) only when it is
+# disk-backed inside canonical $HOME; otherwise upgrade cleanly to a private
+# 0700 dir under $CANON_HOME/.cache to stay off RAM-backed /tmp tmpfs.
+use_caller_tmp=0
+if [[ -n "${TMPDIR:-}" ]]; then
+  tmp_canon="$(validate_dir_py tmpdir "$TMPDIR" "TMPDIR")"
+  if [[ "$tmp_canon" == "$REPO_DIR" || "$tmp_canon" == "$REPO_DIR/"* ]]; then
+    die "Refusing TMPDIR inside repository directory: $tmp_canon (repo: $REPO_DIR)"
+  fi
+  tmp_fs="$(LC_ALL=C stat -f -c '%T' -- "$tmp_canon" 2>/dev/null || true)"
+  if [[ "$tmp_canon" == "$CANON_HOME/"* && "$tmp_fs" != "tmpfs" && "$tmp_fs" != "ramfs" ]]; then
+    export TMPDIR="$tmp_canon"
+    use_caller_tmp=1
+  fi
+fi
+if (( use_caller_tmp == 0 )); then
+  cache_dir="$CANON_HOME/.cache"
+  if [[ "$cache_dir" == "$REPO_DIR" || "$cache_dir" == "$REPO_DIR/"* ]]; then
+    die "Refusing cache directory inside repository directory: $cache_dir"
+  fi
+  [[ ! -L "$cache_dir" ]] || die "Refusing symlinked cache directory: $cache_dir"
+  if [[ -e "$cache_dir" && ! -d "$cache_dir" ]]; then
+    die "Cache path exists and is not a directory: $cache_dir"
+  fi
+  mkdir -p -- "$cache_dir"
+  [[ -d "$cache_dir" && ! -L "$cache_dir" ]] || die "Cache path is not a regular directory: $cache_dir"
+  old_umask="$(umask)"
+  umask 077
+  CI_TMPDIR="$(mktemp -d -- "$cache_dir/omatainer-ci.XXXXXX")"
+  umask "$old_umask"
+  [[ -d "$CI_TMPDIR" && ! -L "$CI_TMPDIR" ]] || die "Failed to create private temporary directory"
+  export TMPDIR="$CI_TMPDIR"
+fi
+if [[ "$TMPDIR" == "$REPO_DIR" || "$TMPDIR" == "$REPO_DIR/"* ]]; then
+  die "Refusing TMPDIR inside repository directory: $TMPDIR (repo: $REPO_DIR)"
+fi
+export TMP="$TMPDIR"
+export TEMP="$TMPDIR"
+
+old_umask="$(umask)"
+umask 077
+CI_WORK="$(mktemp -d -- "$TMPDIR/omatainer-work.XXXXXX")"
+mkdir -p -m 700 -- \
+  "$CI_WORK/tmp" \
+  "$CI_WORK/wt-scan" \
+  "$CI_WORK/pycache" \
+  "$CI_WORK/xdg/cache" \
+  "$CI_WORK/xdg/state" \
+  "$CI_WORK/xdg/config" \
+  "$CI_WORK/xdg/data" \
+  "$CI_WORK/xdg/runtime"
+EMPTY_IGNORE="$CI_WORK/empty.gitleaksignore"
+: > "$EMPTY_IGNORE"
+chmod 600 -- "$EMPTY_IGNORE"
+umask "$old_umask"
+
+# Isolate XDG directories so CI never mutates host ~/.config, ~/.local,
+# ~/.cache/omatainer, or live /run/user/$UID sockets.
+export XDG_CACHE_HOME="$CI_WORK/xdg/cache"
+export XDG_STATE_HOME="$CI_WORK/xdg/state"
+export XDG_CONFIG_HOME="$CI_WORK/xdg/config"
+export XDG_DATA_HOME="$CI_WORK/xdg/data"
+export XDG_RUNTIME_DIR="$CI_WORK/xdg/runtime"
+
+cd -- "$REPO_DIR"
+[[ -f Cargo.toml && ! -L Cargo.toml ]] || die "Cargo.toml missing or symlink in $REPO_DIR"
+[[ -d scripts && ! -L scripts ]] || die "scripts directory missing or symlink in $REPO_DIR"
 
 stages_run=0
 run_stage() {
@@ -292,10 +422,405 @@ run_stage() {
   printf -- '--- [ci-local] %s OK (%ds) ---\n' "$label" "$elapsed"
 }
 
-printf '[ci-local] repo=%s cargo=%s jobs=%s test_threads=%s lock=%s tmpdir=%s test_tmpdir=%s mem_avail=%sMB swap_free=%sMB\n' \
+IN_GIT_REPO=0
+detect_git_repo() {
+  IN_GIT_REPO=0
+  if [[ -e "$REPO_DIR/.git" || -L "$REPO_DIR/.git" ]]; then
+    [[ ! -L "$REPO_DIR/.git" ]] || die "Refusing symlinked .git in repository root: $REPO_DIR/.git"
+    [[ -d "$REPO_DIR/.git" || -f "$REPO_DIR/.git" ]] || die "Refusing non-regular/non-directory .git in repository root: $REPO_DIR/.git"
+    command -v git >/dev/null 2>&1 || die "Repository contains .git but git is not found on PATH"
+    local git_top canon_top
+    git_top="$(git rev-parse --show-toplevel)" || die "Failed to inspect git repository at $REPO_DIR"
+    canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
+    [[ "$canon_top" == "$REPO_DIR" ]] || die "git toplevel ($canon_top) does not match repository root ($REPO_DIR)"
+    IN_GIT_REPO=1
+  fi
+}
+
+check_no_gitleaks_overrides() {
+  local p
+  for p in .gitleaks.toml .gitleaksignore; do
+    if [[ -e "$p" || -L "$p" ]]; then
+      die "Refusing unexpected gitleaks override file in repository root: $p"
+    fi
+  done
+
+  local nested_file="$CI_WORK/gitleaks-overrides.nul"
+  find . \
+    \( -type d \( -name '.git' -o -path './target' -o -path './dist' \) -prune \) \
+    -o \( -name '.gitleaks.toml' -o -name '.gitleaksignore' \) -print0 > "$nested_file"
+  if [[ -s "$nested_file" ]]; then
+    printf 'ERROR [ci-local]: Unexpected gitleaks override file in repository:\n' >&2
+    tr '\0' '\n' < "$nested_file" >&2
+    return 1
+  fi
+
+  # Also reject any git-tracked override file, even if located under a pruned directory.
+  if [[ -e "$REPO_DIR/.git" && ! -L "$REPO_DIR/.git" && ( -d "$REPO_DIR/.git" || -f "$REPO_DIR/.git" ) ]] \
+    && command -v git >/dev/null 2>&1; then
+    local git_top canon_top
+    if git_top="$(git rev-parse --show-toplevel 2>/dev/null)" \
+      && canon_top="$(validate_dir_py dir "$git_top" "git toplevel" 2>/dev/null)" \
+      && [[ "$canon_top" == "$REPO_DIR" ]]; then
+      python3 -I -B - <<'PY'
+import subprocess
+import sys
+
+proc = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
+bad = []
+for raw in proc.stdout.split(b"\0"):
+    if not raw:
+        continue
+    rel = raw.decode("utf-8", errors="replace")
+    parts = rel.split("/")
+    if any(p in (".gitleaks.toml", ".gitleaksignore") for p in parts):
+        bad.append(rel)
+if bad:
+    sys.stderr.write("ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n")
+    for item in bad:
+        sys.stderr.write(f"  {item}\n")
+    sys.exit(1)
+PY
+    fi
+  fi
+
+  printf 'No gitleaks override files found.\n'
+}
+
+# Stage working-tree or non-git files into $CI_WORK/wt-scan using strict dual-dir_fd
+# + O_NOFOLLOW traversal on BOTH source and destination, rejecting '..' traversal,
+# absolute paths, symlink escapes, non-regular files, and inode swaps.
+copy_for_scan_batch() {
+  local mode="$1"
+  local tracked_list="$2"
+  local untracked_list="$3"
+  python3 -I -B - "$mode" "$REPO_DIR" "$CI_WORK/wt-scan" "$tracked_list" "$untracked_list" <<'PY'
+import os
+import shutil
+import stat
+import sys
+
+if not hasattr(os, "O_NOFOLLOW"):
+    sys.stderr.write("ERROR [ci-local]: os.O_NOFOLLOW is required for safe secret-scan staging\n")
+    sys.exit(1)
+
+mode, repo_dir, scan_dir, tracked_path, untracked_path = sys.argv[1:6]
+repo_prefix = repo_dir + os.sep
+
+heavy_top_dirs = {"target", "dist"}
+heavy_nested_dirs = {".git"}
+override_names = {".gitleaks.toml", ".gitleaksignore"}
+
+
+def read_nul_paths(path):
+    if not path:
+        return []
+    with open(path, "rb") as f:
+        raw = f.read()
+    out = []
+    for item in raw.split(b"\0"):
+        if not item:
+            continue
+        rel = os.fsdecode(item)
+        if rel.startswith("./"):
+            rel = rel[2:]
+        if not rel:
+            sys.stderr.write("ERROR [ci-local]: refusing empty relative path during secret scan\n")
+            sys.exit(1)
+        out.append(rel)
+    return out
+
+
+def is_heavy_untracked(parts):
+    if len(parts) > 1 and parts[0] in heavy_top_dirs:
+        return True
+    return any(p in heavy_nested_dirs for p in parts[:-1])
+
+
+dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
+
+
+def stage_one(root_fd, scan_root_fd, rel):
+    if not rel or rel.startswith("/") or rel == ".":
+        sys.stderr.write(f"ERROR [ci-local]: refusing unsafe relative path during secret scan: {rel}\n")
+        sys.exit(1)
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        sys.stderr.write(f"ERROR [ci-local]: refusing unsafe path component during secret scan: {rel}\n")
+        sys.exit(1)
+    if any(p in override_names for p in parts):
+        sys.stderr.write(f"ERROR [ci-local]: refusing gitleaks override file during secret scan: {rel}\n")
+        sys.exit(1)
+
+    cur_fd = root_fd
+    dst_cur_fd = scan_root_fd
+    leaf_fd = -1
+    dst_fd = -1
+    try:
+        for comp in parts[:-1]:
+            try:
+                next_fd = os.open(comp, dir_flags, dir_fd=cur_fd)
+            except OSError as exc:
+                sys.stderr.write(
+                    f"ERROR [ci-local]: refusing unsafe or symlinked directory component '{comp}' in {rel}: {exc}\n"
+                )
+                sys.exit(1)
+            if cur_fd != root_fd:
+                os.close(cur_fd)
+            cur_fd = next_fd
+
+        try:
+            leaf_fd = os.open(parts[-1], leaf_flags, dir_fd=cur_fd)
+        except OSError as exc:
+            sys.stderr.write(
+                f"ERROR [ci-local]: refusing symlink or unreadable file during secret scan: {rel} ({exc})\n"
+            )
+            sys.exit(1)
+
+        st_fd = os.fstat(leaf_fd)
+        if not stat.S_ISREG(st_fd.st_mode):
+            sys.stderr.write(f"ERROR [ci-local]: refusing non-regular file during secret scan: {rel}\n")
+            sys.exit(1)
+
+        full = os.path.join(repo_dir, *parts)
+        try:
+            canon = os.path.realpath(full, strict=True)
+            st_canon = os.lstat(canon)
+        except OSError as exc:
+            sys.stderr.write(
+                f"ERROR [ci-local]: failed to canonicalize file during secret scan: {rel} ({exc})\n"
+            )
+            sys.exit(1)
+        if canon != os.path.normpath(full) or not canon.startswith(repo_prefix):
+            sys.stderr.write(
+                f"ERROR [ci-local]: refusing file resolving outside repo or via symlink: {rel} -> {canon}\n"
+            )
+            sys.exit(1)
+        if (st_fd.st_dev, st_fd.st_ino) != (st_canon.st_dev, st_canon.st_ino):
+            sys.stderr.write(
+                f"ERROR [ci-local]: refusing file whose inode changed during secret scan: {rel}\n"
+            )
+            sys.exit(1)
+
+        for comp in parts[:-1]:
+            try:
+                os.mkdir(comp, 0o700, dir_fd=dst_cur_fd)
+            except FileExistsError:
+                pass
+            next_dst_fd = os.open(comp, dir_flags, dir_fd=dst_cur_fd)
+            if dst_cur_fd != scan_root_fd:
+                os.close(dst_cur_fd)
+            dst_cur_fd = next_dst_fd
+
+        dst_fd = os.open(parts[-1], dst_flags, 0o600, dir_fd=dst_cur_fd)
+        with os.fdopen(leaf_fd, "rb", closefd=True) as src:
+            leaf_fd = -1
+            with os.fdopen(dst_fd, "wb", closefd=True) as dst:
+                dst_fd = -1
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+        return True
+    finally:
+        if dst_fd >= 0:
+            os.close(dst_fd)
+        if leaf_fd >= 0:
+            os.close(leaf_fd)
+        if dst_cur_fd != scan_root_fd:
+            os.close(dst_cur_fd)
+        if cur_fd != root_fd:
+            os.close(cur_fd)
+
+
+root_fd = os.open(repo_dir, dir_flags)
+scan_root_fd = os.open(scan_dir, dir_flags)
+try:
+    seen = set()
+    copied = 0
+
+    for rel in read_nul_paths(tracked_path):
+        if rel in seen:
+            continue
+        seen.add(rel)
+        parts = rel.split("/")
+        if ".git" in parts[:-1]:
+            continue
+        if stage_one(root_fd, scan_root_fd, rel):
+            copied += 1
+
+    for rel in read_nul_paths(untracked_path):
+        if rel in seen:
+            continue
+        seen.add(rel)
+        parts = rel.split("/")
+        if is_heavy_untracked(parts):
+            continue
+        if stage_one(root_fd, scan_root_fd, rel):
+            copied += 1
+finally:
+    os.close(scan_root_fd)
+    os.close(root_fd)
+
+sys.stdout.write(str(copied))
+PY
+}
+
+run_gitleaks_git() {
+  env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
+    TMPDIR="$CI_WORK/tmp" TMP="$CI_WORK/tmp" TEMP="$CI_WORK/tmp" \
+    gitleaks git --no-banner --no-color --redact --ignore-gitleaks-allow \
+    --gitleaks-ignore-path "$EMPTY_IGNORE" "$@"
+}
+
+run_gitleaks_dir() {
+  env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
+    TMPDIR="$CI_WORK/tmp" TMP="$CI_WORK/tmp" TEMP="$CI_WORK/tmp" \
+    gitleaks dir --max-archive-depth 2 --no-banner --no-color --redact \
+    --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE" "$@"
+}
+
+run_gitleaks_scan() {
+  detect_git_repo
+  safe_rm_dir "$CI_WORK/wt-scan"
+  mkdir -p -m 700 -- "$CI_WORK/wt-scan"
+
+  local scans_run=0
+  local copied=0
+  if (( IN_GIT_REPO == 1 )); then
+    local staged_rc=0
+    git diff --cached --quiet -- || staged_rc=$?
+    if (( staged_rc == 1 )); then
+      printf 'Scanning staged changes with gitleaks...\n'
+      run_gitleaks_git --staged
+      scans_run=$((scans_run + 1))
+    elif (( staged_rc > 1 )); then
+      die "git diff --cached --quiet failed with exit code $staged_rc"
+    fi
+
+    if git rev-parse --verify HEAD >/dev/null 2>&1; then
+      local remotes
+      remotes="$(git remote)" || die "git remote failed during gitleaks scan"
+      if [[ -n "$remotes" ]]; then
+        printf 'Scanning HEAD commit with gitleaks...\n'
+        run_gitleaks_git --log-opts="-n 1"
+        scans_run=$((scans_run + 1))
+
+        local unpushed
+        unpushed="$(git rev-list HEAD --not --remotes)" || die "git rev-list HEAD --not --remotes failed"
+        if [[ -n "$unpushed" ]]; then
+          printf 'Scanning unpushed commits (HEAD --not --remotes) with gitleaks...\n'
+          run_gitleaks_git --log-opts="HEAD --not --remotes"
+          scans_run=$((scans_run + 1))
+        fi
+      else
+        printf 'Scanning local commit history (no git remotes configured) with gitleaks...\n'
+        run_gitleaks_git --log-opts="HEAD"
+        scans_run=$((scans_run + 1))
+      fi
+    fi
+
+    # Note: git ls-files --exclude-standard skips local gitignored files
+    # (e.g., local .env*) in git mode; force-tracked/staged files are scanned
+    # above/below, and non-git mode scans all files present in the tree.
+    local wt_tracked="$CI_WORK/wt-tracked.nul"
+    local wt_untracked="$CI_WORK/wt-untracked.nul"
+    git diff --no-renames -z --name-only --diff-filter=d > "$wt_tracked"
+    git ls-files -z --others --exclude-standard > "$wt_untracked"
+    # git ls-files silently omits FIFOs/sockets/devices; append any special files
+    # outside pruned dirs so copy_for_scan_batch rejects them fail-closed.
+    find . \
+      \( -type d \( -name '.git' -o -path './target' -o -path './dist' \) -prune \) \
+      -o \( ! -type d ! -type f ! -type l \) -print0 >> "$wt_untracked"
+
+    copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")"
+    if (( copied > 0 )); then
+      printf 'Scanning %d unstaged/untracked working-tree file(s) with gitleaks dir...\n' "$copied"
+      run_gitleaks_dir -- "$CI_WORK/wt-scan"
+      scans_run=$((scans_run + 1))
+    fi
+
+    (( scans_run > 0 )) || die "No commits, staged changes, or working-tree files were scanned by gitleaks in $REPO_DIR"
+  else
+    local nongit_files="$CI_WORK/nongit-files.nul"
+    find . \
+      \( -type d \( -name '.git' -o -path './target' -o -path './dist' \) -prune \) \
+      -o \( ! -type d \) -print0 > "$nongit_files"
+
+    copied="$(copy_for_scan_batch nongit "" "$nongit_files")"
+    (( copied > 0 )) || die "No files found to scan in non-git directory $REPO_DIR"
+    printf 'Scanning %d non-git file(s) with gitleaks dir...\n' "$copied"
+    run_gitleaks_dir -- "$CI_WORK/wt-scan"
+  fi
+}
+
+# Fail-fast gitleaks preflight BEFORE build-tool checks and heavy Cargo stages
+# (override check first so rogue .gitleaks.toml/.gitleaksignore fails even if
+# gitleaks is absent from PATH).
+if (( SKIP_GITLEAKS == 0 )); then
+  run_stage "gitleaks override preflight" check_no_gitleaks_overrides
+  command -v gitleaks >/dev/null 2>&1 \
+    || die "gitleaks is required on PATH (pass --skip-gitleaks or FLEET_CI_SKIP_GITLEAKS=1 outside strict mode to bypass)"
+  detect_git_repo
+else
+  warn "Skipping gitleaks secret scan (--skip-gitleaks / FLEET_CI_SKIP_GITLEAKS=1)"
+fi
+
+for tool in bash cargo cc pkg-config sha256sum tar gzip; do
+  command -v "$tool" >/dev/null 2>&1 || die "Required tool not found on PATH: $tool"
+done
+cargo fmt --version >/dev/null 2>&1 || die "rustfmt component not available (cargo fmt --version failed)"
+cargo clippy --version >/dev/null 2>&1 || die "clippy component not available (cargo clippy --version failed)"
+
+# Keep Unix-domain socket paths in src/ipc.rs unit tests well under Linux's
+# 108-byte SUN_LEN limit (~67 bytes appended after TMPDIR). Prefer a short
+# disk-backed dir under $CANON_HOME/.cache when <=32 bytes; otherwise use a
+# validated private 0700 dir under /tmp (17 bytes) removed on exit.
+old_umask="$(umask)"
+umask 077
+canon_home_bytes="$(LC_ALL=C printf '%s' "$CANON_HOME" | wc -c)"
+if (( canon_home_bytes + 17 <= 32 )); then
+  test_parent="$CANON_HOME/.cache"
+  [[ ! -L "$test_parent" ]] || die "Refusing symlinked cache directory for TEST_TMPDIR: $test_parent"
+  if [[ -e "$test_parent" && ! -d "$test_parent" ]]; then
+    die "Cache path exists and is not a directory: $test_parent"
+  fi
+  mkdir -p -- "$test_parent"
+  test_parent_canon="$(validate_dir_py tmpdir "$test_parent" "TEST_TMPDIR parent")"
+  if [[ "$test_parent_canon" == "$REPO_DIR" || "$test_parent_canon" == "$REPO_DIR/"* ]]; then
+    die "Refusing TEST_TMPDIR parent inside repository directory: $test_parent_canon"
+  fi
+  TEST_TMPDIR="$(mktemp -d -- "$test_parent_canon/ot.XXXXXX")"
+else
+  test_parent_canon="$(validate_dir_py tmpdir "/tmp" "system /tmp")"
+  if [[ "$test_parent_canon" == "$REPO_DIR" || "$test_parent_canon" == "$REPO_DIR/"* ]]; then
+    die "Refusing TEST_TMPDIR parent inside repository directory: $test_parent_canon"
+  fi
+  TEST_TMPDIR="$(mktemp -d -- "$test_parent_canon/oma-t.XXXXXX")"
+fi
+umask "$old_umask"
+
+# 5 GB RAM / zram-safe Cargo defaults. Never inject custom RUSTFLAGS so existing
+# warm target/ caches stay valid.
+export CARGO_TERM_COLOR="${CARGO_TERM_COLOR:-never}"
+
+if (( env_temp_clone == 1 )) && [[ -z "${CARGO_INCREMENTAL:-}" ]]; then
+  export CARGO_INCREMENTAL=0
+fi
+
+declare -a cargo_lock_args=(--locked)
+if (( CARGO_OFFLINE == 1 )); then
+  cargo_lock_args=(--frozen)
+fi
+
+declare -a clippy_tail=()
+if (( CLIPPY_DENY_WARNINGS == 1 )); then
+  clippy_tail=(-- -D warnings)
+fi
+
+printf '[ci-local] repo=%s cargo=%s jobs=%s test_threads=%s lock=%s strict=%d gitleaks=%d clippy_deny=%d tmpdir=%s test_tmpdir=%s mem_avail=%sMB swap_free=%sMB\n' \
   "$REPO_DIR" "$(cargo --version)" "$CARGO_BUILD_JOBS" "$RUST_TEST_THREADS" \
-  "${cargo_lock_args[*]}" "$TMPDIR" "$TEST_TMPDIR" \
-  "$(mem_field_mb MemAvailable)" "$(mem_field_mb SwapFree)"
+  "${cargo_lock_args[*]}" "$STRICT" "$((1 - SKIP_GITLEAKS))" "$CLIPPY_DENY_WARNINGS" \
+  "$TMPDIR" "$TEST_TMPDIR" "$(mem_field_mb MemAvailable)" "$(mem_field_mb SwapFree)"
 
 # Stage 1: Shell syntax checks on install.sh and all scripts/*.sh
 check_shell_syntax() {
@@ -305,6 +830,7 @@ check_shell_syntax() {
     scripts/install-omarchy.sh
     scripts/package-release.sh
     scripts/release-local.sh
+    scripts/test-ci-local.sh
     scripts/test-install.sh
   )
   local -A checked=()
@@ -333,6 +859,7 @@ check_python_syntax() {
     scripts/generate-third-party-licenses.py
     scripts/patch-omarchy-configs.py
     scripts/render-release-notes.py
+    scripts/test-release-scripts.py
   )
   local -A seen=()
   local -a py_files=()
@@ -357,14 +884,14 @@ run_stage "python syntax check (scripts/*.py)" check_python_syntax
 
 # Stage 3: Release integrity, plugin manifest, docs links, and policy hygiene
 run_stage "release integrity check (scripts/check-release-integrity.py)" \
-  python3 -I -B scripts/check-release-integrity.py --root "$REPO_DIR"
+  python3 -I -B -- scripts/check-release-integrity.py --root "$REPO_DIR"
 
 # Stage 4: Formatting check
 run_stage "cargo fmt --all -- --check" cargo fmt --all -- --check
 
-# Stage 5: Strict Clippy across all targets
-run_stage "cargo clippy (${cargo_lock_args[*]} --all-targets -- -D warnings)" \
-  cargo clippy "${cargo_lock_args[@]}" --all-targets -- -D warnings
+# Stage 5: Clippy across all targets
+run_stage "cargo clippy (${cargo_lock_args[*]} --all-targets ${clippy_tail[*]:-})" \
+  cargo clippy "${cargo_lock_args[@]}" --all-targets "${clippy_tail[@]}"
 
 # Stage 6: Compile tests on disk-backed TMPDIR, then execute with SUN_LEN-safe TEST_TMPDIR
 run_stage "cargo test compile (${cargo_lock_args[*]} --no-run)" \
@@ -387,111 +914,33 @@ run_install_tests() {
 }
 run_stage "scripts/test-install.sh" run_install_tests
 
-# Stage 9: Fail-closed gitleaks override check + secret scan (never walks target/ or dist/)
-check_no_gitleaks_overrides() {
-  local p
-  for p in .gitleaks.toml .gitleaksignore; do
-    if [[ -e "$p" || -L "$p" ]]; then
-      die "Refusing unexpected gitleaks override file in repository root: $p"
-    fi
-  done
-  local nested
-  nested="$(find . \( -path './.git' -o -path './target' -o -path './dist' \) -prune \
-    -o \( -name '.gitleaks.toml' -o -name '.gitleaksignore' \) -print)"
-  if [[ -n "$nested" ]]; then
-    printf 'Unexpected gitleaks override file in repository:\n%s\n' "$nested" >&2
-    return 1
-  fi
-  printf 'No gitleaks override files found.\n'
+# Stage 9: Offline release script unit tests
+run_release_script_tests() {
+  [[ -f scripts/test-release-scripts.py && ! -L scripts/test-release-scripts.py ]] \
+    || die "scripts/test-release-scripts.py missing or symlink"
+  TMPDIR="$CI_WORK/tmp" TMP="$CI_WORK/tmp" TEMP="$CI_WORK/tmp" \
+    python3 -I -B -- scripts/test-release-scripts.py
 }
-run_stage "gitleaks override check" check_no_gitleaks_overrides
+run_stage "scripts/test-release-scripts.py" run_release_script_tests
 
-copy_for_scan() {
-  local rel="$1"
-  [[ -f "$rel" && ! -L "$rel" ]] || return 1
-  local canon
-  canon="$(realpath -e -- "$rel")" || die "Failed to canonicalize file during secret scan: $rel"
-  [[ "$canon" == "$REPO_DIR/"* ]] || die "Refusing file resolving outside repo during secret scan: $rel -> $canon"
-  local parent
-  parent="$(dirname -- "$rel")"
-  mkdir -p -- "$CI_WORK/wt-scan/$parent" || die "Failed to create scan directory for: $rel"
-  cp -P -- "./$rel" "$CI_WORK/wt-scan/$rel" || die "Failed to stage file for secret scan: $rel"
-  return 0
+# Stage 10: Offline R2 CI regression suite
+run_ci_local_tests() {
+  [[ -f scripts/test-ci-local.sh && ! -L scripts/test-ci-local.sh ]] \
+    || die "scripts/test-ci-local.sh missing or symlink"
+  TMPDIR="$CI_WORK/tmp" TMP="$CI_WORK/tmp" TEMP="$CI_WORK/tmp" \
+    bash -- scripts/test-ci-local.sh
 }
+if (( SKIP_GITLEAKS == 1 )) && ! command -v gitleaks >/dev/null 2>&1; then
+  warn "Skipping scripts/test-ci-local.sh (--skip-gitleaks active and gitleaks is not on PATH)"
+else
+  run_stage "scripts/test-ci-local.sh" run_ci_local_tests
+fi
 
-run_gitleaks_scan() {
-  local in_git=0 git_top canon_top
-  git_top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-  if [[ -n "$git_top" && -d "$git_top" ]]; then
-    canon_top="$(realpath -e -- "$git_top")"
-    if [[ "$canon_top" == "$REPO_DIR" ]]; then
-      in_git=1
-    fi
-  fi
-
-  if (( in_git == 1 )); then
-    if git rev-parse --verify HEAD >/dev/null 2>&1; then
-      printf 'Scanning HEAD commit history with gitleaks...\n'
-      env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-        gitleaks git --no-banner --no-color --redact --ignore-gitleaks-allow \
-        --gitleaks-ignore-path "$EMPTY_IGNORE" --log-opts="HEAD"
-    fi
-
-    local staged_rc=0
-    git diff --cached --quiet -- || staged_rc=$?
-    if (( staged_rc == 1 )); then
-      printf 'Scanning staged changes with gitleaks...\n'
-      env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-        gitleaks git --staged --no-banner --no-color --redact --ignore-gitleaks-allow \
-        --gitleaks-ignore-path "$EMPTY_IGNORE"
-    elif (( staged_rc > 1 )); then
-      die "git diff --cached --quiet failed with exit code $staged_rc"
-    fi
-
-    local wt_files="$CI_WORK/wt-files.nul"
-    : > "$wt_files"
-    git diff -z --name-only --diff-filter=ACMRT >> "$wt_files"
-    git ls-files -z --others --exclude-standard >> "$wt_files"
-
-    local -A seen=()
-    local copied=0 rel
-    while IFS= read -r -d '' rel; do
-      [[ -n "$rel" && -z "${seen[$rel]:-}" ]] || continue
-      seen["$rel"]=1
-      if copy_for_scan "$rel"; then
-        copied=$((copied + 1))
-      fi
-    done < "$wt_files"
-
-    if (( copied > 0 )); then
-      printf 'Scanning %d unstaged/untracked working-tree file(s) with gitleaks dir...\n' "$copied"
-      env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-        gitleaks dir --max-archive-depth 2 --no-banner --no-color --redact \
-        --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE" \
-        -- "$CI_WORK/wt-scan"
-    fi
-  else
-    local nongit_files="$CI_WORK/nongit-files.nul"
-    find . \( -path './.git' -o -path './target' -o -path './dist' \) -prune \
-      -o -type f -print0 > "$nongit_files"
-
-    local copied=0 rel
-    while IFS= read -r -d '' rel; do
-      rel="${rel#./}"
-      [[ -n "$rel" ]] || continue
-      if copy_for_scan "$rel"; then
-        copied=$((copied + 1))
-      fi
-    done < "$nongit_files"
-    (( copied > 0 )) || die "No files found to scan in non-git directory $REPO_DIR"
-    printf 'Scanning %d non-git file(s) with gitleaks dir...\n' "$copied"
-    env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML TMPDIR="$CI_WORK/tmp" \
-      gitleaks dir --max-archive-depth 2 --no-banner --no-color --redact \
-      --ignore-gitleaks-allow --gitleaks-ignore-path "$EMPTY_IGNORE" \
-      -- "$CI_WORK/wt-scan"
-  fi
-}
-run_stage "gitleaks secret scan" run_gitleaks_scan
+# Stage 11: Post-build fail-closed gitleaks override check + secret scan
+if (( SKIP_GITLEAKS == 0 )); then
+  run_stage "gitleaks override check" check_no_gitleaks_overrides
+  run_stage "gitleaks secret scan" run_gitleaks_scan
+fi
 
 printf '\n[ci-local] ALL STAGES PASSED (%d stages; mem_avail=%sMB swap_free=%sMB)\n' \
   "$stages_run" "$(mem_field_mb MemAvailable)" "$(mem_field_mb SwapFree)"

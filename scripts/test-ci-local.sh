@@ -1,0 +1,800 @@
+#!/usr/bin/env bash
+# Offline regression test suite for scripts/ci-local.sh (R2 fail-closed parity).
+# Runs completely isolated on synthetic temp fixtures with stubbed Cargo and
+# real bash/python3/git/gitleaks; never mutates the repository or host HOME.
+set -euo pipefail
+
+SCRIPT_SOURCE="${BASH_SOURCE[0]}"
+[[ -f "$SCRIPT_SOURCE" && ! -L "$SCRIPT_SOURCE" ]] || {
+  printf 'FAIL: missing or symlinked test script: %s\n' "$SCRIPT_SOURCE" >&2
+  exit 1
+}
+ROOT="$(CDPATH='' cd -- "$(dirname -- "$SCRIPT_SOURCE")/.." && pwd -P)"
+CI_LOCAL="$ROOT/scripts/ci-local.sh"
+
+PASS_COUNT=0
+FAIL_COUNT=0
+TEST_ROOT=""
+CLEANUP_DONE=0
+
+safe_rm_dir() {
+  local d="$1"
+  if [[ -n "$d" && "$d" == /* && "$d" != "/" && ! -L "$d" && -d "$d" ]]; then
+    find "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
+    rm -rf -- "$d"
+  fi
+}
+
+cleanup() {
+  local rc=$?
+  if (( CLEANUP_DONE == 1 )); then
+    return "$rc"
+  fi
+  CLEANUP_DONE=1
+  set +e
+  safe_rm_dir "${TEST_ROOT:-}"
+  return "$rc"
+}
+
+on_signal() {
+  local sig_rc="$1"
+  trap - INT TERM HUP
+  cleanup
+  exit "$sig_rc"
+}
+
+trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
+
+pass() {
+  PASS_COUNT=$((PASS_COUNT + 1))
+  printf 'PASS: %s\n' "$1"
+}
+
+fail() {
+  FAIL_COUNT=$((FAIL_COUNT + 1))
+  printf 'FAIL: %s\n' "$1" >&2
+  exit 1
+}
+
+# Resolve required real host binaries once before constructing isolated PATHs.
+resolve_bin() {
+  local name="$1"
+  local found=""
+  if found="$(command -v "$name" 2>/dev/null)"; then
+    readlink -f -- "$found"
+    return 0
+  fi
+  if [[ -n "${HOME:-}" && -x "$HOME/.local/bin/$name" ]]; then
+    readlink -f -- "$HOME/.local/bin/$name"
+    return 0
+  fi
+  fail "required host binary not found on PATH: $name"
+}
+
+REAL_BASH="$(resolve_bin bash)"
+REAL_PYTHON3="$(resolve_bin python3)"
+REAL_GIT="$(resolve_bin git)"
+REAL_GITLEAKS="$(resolve_bin gitleaks)"
+
+# Pick a disk-backed scratch parent disjoint from $ROOT (never /tmp tmpfs).
+SCRATCH_PARENT=""
+if [[ -n "${TMPDIR:-}" && -d "$TMPDIR" && ! -L "$TMPDIR" ]]; then
+  cand="$(readlink -f -- "$TMPDIR")"
+  cand_fs="$(LC_ALL=C stat -f -c '%T' -- "$cand" 2>/dev/null || true)"
+  if [[ "$cand" != "$ROOT" && "$cand" != "$ROOT/"* && "$cand_fs" != "tmpfs" && "$cand_fs" != "ramfs" ]]; then
+    SCRATCH_PARENT="$cand"
+  fi
+fi
+if [[ -z "$SCRATCH_PARENT" ]]; then
+  [[ -n "${HOME:-}" && -d "$HOME" && ! -L "$HOME" ]] || fail "HOME must be a non-symlink directory"
+  home_real="$(readlink -f -- "$HOME")"
+  mkdir -p -- "$home_real/.cache"
+  SCRATCH_PARENT="$home_real/.cache"
+fi
+
+old_umask="$(umask)"
+umask 077
+TEST_ROOT="$(mktemp -d -- "$SCRATCH_PARENT/omatainer-ci-test.XXXXXX")"
+umask "$old_umask"
+
+# Assemble synthetic secret & allow-tag dynamically at runtime so this test
+# script contains zero literal secret patterns.
+SYNTH_PREFIX="gh"
+SYNTH_PREFIX="${SYNTH_PREFIX}p_"
+SYNTH_TOKEN="${SYNTH_PREFIX}9kLm2NpQr8StUv3WxYz7AbCd4EfGh6IjKl5Q"
+SYNTH_LINE="const token = \"${SYNTH_TOKEN}\";"
+ALLOW_TAG="gitleaks"
+ALLOW_TAG="${ALLOW_TAG}:allow"
+SYNTH_ALLOW_LINE="const token = \"${SYNTH_TOKEN}\"; // ${ALLOW_TAG}"
+
+# Create an allowlisted bin directory with stub cargo and real core tools.
+make_stub_bin() {
+  local bin_dir="$1"
+  local inc_gitleaks="${2:-1}"
+  local inc_git="${3:-1}"
+  local cargo_log="${4:-}"
+  mkdir -p -- "$bin_dir"
+
+  cat > "$bin_dir/cargo" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ -n "${cargo_log}" ]]; then
+  printf '%s\n' "\$*" >> "${cargo_log}"
+fi
+case "\${1:-}" in
+  --version) echo "cargo 1.90.0-stub" ;;
+  fmt)
+    if [[ "\${2:-}" == "--version" ]]; then
+      echo "rustfmt 1.90.0-stub"
+    fi
+    exit 0
+    ;;
+  clippy)
+    if [[ "\${2:-}" == "--version" ]]; then
+      echo "clippy 0.1.90-stub"
+    fi
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+  chmod 0755 "$bin_dir/cargo"
+
+  ln -sf "$REAL_PYTHON3" "$bin_dir/python3"
+  if [[ "$inc_gitleaks" == "1" ]]; then
+    ln -sf "$REAL_GITLEAKS" "$bin_dir/gitleaks"
+  fi
+  if [[ "$inc_git" == "1" ]]; then
+    ln -sf "$REAL_GIT" "$bin_dir/git"
+  fi
+
+  local tool resolved
+  for tool in \
+    bash sh cc pkg-config sha256sum tar gzip find mktemp mkdir rm cp mv chmod \
+    dirname basename env awk grep sed tr cat uname sort tail head ls stat wc readlink; do
+    if resolved="$(command -v "$tool" 2>/dev/null)"; then
+      resolved="$(readlink -f -- "$resolved")"
+      if [[ ! -e "$bin_dir/$tool" ]]; then
+        ln -sf "$resolved" "$bin_dir/$tool"
+      fi
+    fi
+  done
+}
+
+populate_stub_repo() {
+  local repo_dir="$1"
+  mkdir -p -- "$repo_dir/scripts" "$repo_dir/src"
+  cat > "$repo_dir/Cargo.toml" <<'EOF'
+[package]
+name = "omatainer-stub"
+version = "0.1.0"
+edition = "2021"
+EOF
+  printf 'fn main() {}\n' > "$repo_dir/src/main.rs"
+  printf '#!/usr/bin/env bash\nexit 0\n' > "$repo_dir/install.sh"
+  chmod 0755 "$repo_dir/install.sh"
+
+  local sh_name
+  for sh_name in \
+    ci-local.sh install-omarchy.sh package-release.sh release-local.sh \
+    test-ci-local.sh test-install.sh; do
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$repo_dir/scripts/$sh_name"
+    chmod 0755 "$repo_dir/scripts/$sh_name"
+  done
+
+  local py_name
+  for py_name in \
+    check-release-integrity.py generate-third-party-licenses.py \
+    patch-omarchy-configs.py render-release-notes.py test-release-scripts.py; do
+    printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$repo_dir/scripts/$py_name"
+    chmod 0755 "$repo_dir/scripts/$py_name"
+  done
+}
+
+git_clean() {
+  local repo_dir="$1"
+  shift
+  env -i \
+    PATH="/usr/bin:/bin" \
+    HOME="$repo_dir" \
+    GIT_AUTHOR_NAME="Michael C. Hurley" \
+    GIT_AUTHOR_EMAIL="test@example.com" \
+    GIT_COMMITTER_NAME="Michael C. Hurley" \
+    GIT_COMMITTER_EMAIL="test@example.com" \
+    "$REAL_GIT" -C "$repo_dir" "$@"
+}
+
+init_git_fixture() {
+  local repo_dir="$1"
+  git_clean "$repo_dir" init -q -b main
+  git_clean "$repo_dir" config user.name "Michael C. Hurley"
+  git_clean "$repo_dir" config user.email "test@example.com"
+  git_clean "$repo_dir" add -A
+  git_clean "$repo_dir" commit -q -m "Initial fixture"
+}
+
+# Run scripts/ci-local.sh inside a clean env (no host HOME/PATH leakage).
+# Sets LAST_RC and LAST_OUT.
+LAST_RC=0
+LAST_OUT=""
+run_ci() {
+  local home_dir="$1"
+  local bin_dir="$2"
+  local repo_dir="$3"
+  shift 3
+  local -a extra_env=()
+  local -a cli_args=()
+  local in_args=0
+  local has_active_override=0
+  local item
+  for item in "$@"; do
+    if (( in_args == 0 )) && [[ "$item" == "--" ]]; then
+      in_args=1
+      continue
+    fi
+    if (( in_args == 0 )); then
+      extra_env+=("$item")
+      if [[ "$item" == _OMATAINER_CI_ACTIVE_REPO=* ]]; then
+        has_active_override=1
+      fi
+    else
+      cli_args+=("$item")
+    fi
+  done
+
+  local -a full_env=(
+    "HOME=$home_dir"
+    "PATH=$bin_dir"
+    "LANG=C.UTF-8"
+    "LC_ALL=C.UTF-8"
+    "FLEET_CI_REPO_DIR=$repo_dir"
+  )
+  if (( has_active_override == 0 )); then
+    full_env+=("_OMATAINER_CI_ACTIVE_REPO=${_OMATAINER_CI_ACTIVE_REPO:-$ROOT}")
+  fi
+  if (( ${#extra_env[@]} > 0 )); then
+    full_env+=("${extra_env[@]}")
+  fi
+
+  LAST_RC=0
+  LAST_OUT="$(env -i "${full_env[@]}" "$REAL_BASH" -- "$CI_LOCAL" "${cli_args[@]}" 2>&1)" || LAST_RC=$?
+}
+
+assert_rc() {
+  local expected="$1"
+  local label="$2"
+  if [[ "$LAST_RC" -ne "$expected" ]]; then
+    printf -- '--- output (%s) ---\n%s\n---\n' "$label" "$LAST_OUT" >&2
+    fail "$label: expected exit code $expected, got $LAST_RC"
+  fi
+}
+
+assert_match() {
+  local pattern="$1"
+  local label="$2"
+  if ! grep -Eq -- "$pattern" <<< "$LAST_OUT"; then
+    printf -- '--- output (%s) ---\n%s\n---\n' "$label" "$LAST_OUT" >&2
+    fail "$label: output did not match /$pattern/"
+  fi
+}
+
+make_fixture_case() {
+  local name="$1"
+  local inc_gl="${2:-1}"
+  local inc_git="${3:-1}"
+  local do_git="${4:-1}"
+  local cargo_log="${5:-}"
+  FX_DIR="$TEST_ROOT/$name"
+  FX_HOME="$FX_DIR/home"
+  FX_TMP="$FX_HOME/tmp"
+  FX_BIN="$FX_DIR/bin"
+  FX_REPO="$FX_DIR/repo"
+  mkdir -p -- "$FX_TMP"
+  make_stub_bin "$FX_BIN" "$inc_gl" "$inc_git" "$cargo_log"
+  populate_stub_repo "$FX_REPO"
+  if [[ "$do_git" == "1" ]]; then
+    init_git_fixture "$FX_REPO"
+  fi
+}
+
+# 1. CLI flags, strict 0|1 boolean validation, positive-int validation, strict vs skip conflict
+make_fixture_case "cli-env" 1 1 1
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_STRICT=true" -- --help
+assert_rc 0 "--help exits 0 with invalid FLEET_CI_STRICT"
+assert_match "Usage: scripts/ci-local\\.sh" "--help shows usage"
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" -- --bogus-flag
+assert_rc 2 "unknown CLI flag exits 2"
+
+for kv in \
+  "FLEET_CI_STRICT=true" \
+  "FLEET_CI_SKIP_GITLEAKS=yes" \
+  "FLEET_CI_REQUIRE_GITLEAKS=on" \
+  "FLEET_CI_CARGO_OFFLINE=2" \
+  "FLEET_CI_TEMP_CLONE=true" \
+  "FLEET_CI_CLIPPY_DENY_WARNINGS=nope"; do
+  run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "$kv" --
+  assert_rc 1 "invalid bool $kv fails closed"
+  assert_match "must be 0 or 1" "invalid bool $kv message"
+done
+
+for kv in "CARGO_BUILD_JOBS=0" "CARGO_BUILD_JOBS=abc" "RUST_TEST_THREADS=0" "RUST_TEST_THREADS=-1"; do
+  run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "$kv" --
+  assert_rc 1 "invalid int $kv fails closed"
+  assert_match "must be a positive integer" "invalid int $kv message"
+done
+
+# All 7 strict / require-gitleaks vs skip-gitleaks combos
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" -- --strict --skip-gitleaks
+assert_rc 1 "--strict + --skip-gitleaks refused"
+assert_match "Refusing --skip-gitleaks" "conflict msg 1"
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" -- --skip-gitleaks --strict
+assert_rc 1 "--skip-gitleaks + --strict refused"
+assert_match "Refusing --skip-gitleaks" "conflict msg 2"
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_SKIP_GITLEAKS=1" -- --strict
+assert_rc 1 "--strict + FLEET_CI_SKIP_GITLEAKS=1 refused"
+assert_match "Refusing --skip-gitleaks" "conflict msg 3"
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_STRICT=1" -- --skip-gitleaks
+assert_rc 1 "FLEET_CI_STRICT=1 + --skip-gitleaks refused"
+assert_match "Refusing --skip-gitleaks" "conflict msg 4"
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_STRICT=1" "FLEET_CI_SKIP_GITLEAKS=1" --
+assert_rc 1 "FLEET_CI_STRICT=1 + FLEET_CI_SKIP_GITLEAKS=1 refused"
+assert_match "Refusing --skip-gitleaks" "conflict msg 5"
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_REQUIRE_GITLEAKS=1" -- --skip-gitleaks
+assert_rc 1 "FLEET_CI_REQUIRE_GITLEAKS=1 + --skip-gitleaks refused"
+assert_match "Refusing --skip-gitleaks" "conflict msg 6"
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_REQUIRE_GITLEAKS=1" "FLEET_CI_SKIP_GITLEAKS=1" --
+assert_rc 1 "FLEET_CI_REQUIRE_GITLEAKS=1 + FLEET_CI_SKIP_GITLEAKS=1 refused"
+assert_match "Refusing --skip-gitleaks" "conflict msg 7"
+pass "CLI options, strict 0|1 & pos-int validation, and all 7 strict/skip conflict combos"
+
+# 2. Missing gitleaks fail-closed, non-strict skip, override preflight order (root/broken/nested/tracked-target)
+make_fixture_case "no-gitleaks" 0 1 1
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "missing gitleaks fails closed by default"
+assert_match "gitleaks is required on PATH" "missing gitleaks message"
+
+# Non-strict --skip-gitleaks without gitleaks must ALSO skip Stage 10 (even if test-ci-local.sh fails without gitleaks)
+printf '#!/usr/bin/env bash\necho "should not run without gitleaks" >&2\nexit 1\n' > "$FX_REPO/scripts/test-ci-local.sh"
+chmod 0755 "$FX_REPO/scripts/test-ci-local.sh"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" -- --skip-gitleaks
+assert_rc 0 "non-strict --skip-gitleaks passes without gitleaks (skips Stage 10 too)"
+assert_match "Skipping gitleaks secret scan" "skip warning"
+assert_match "Skipping scripts/test-ci-local\\.sh" "skip stage 10 warning"
+[[ -d "$FX_TMP" ]] || fail "caller TMPDIR ($FX_TMP) must survive ci-local.sh exit"
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_SKIP_GITLEAKS=1" --
+assert_rc 0 "non-strict FLEET_CI_SKIP_GITLEAKS=1 passes without gitleaks"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$FX_REPO/scripts/test-ci-local.sh"
+chmod 0755 "$FX_REPO/scripts/test-ci-local.sh"
+
+# Root .gitleaksignore must fail BEFORE missing-gitleaks check
+printf 'fake:fp:1\n' > "$FX_REPO/.gitleaksignore"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/.gitleaksignore"
+assert_rc 1 "root .gitleaksignore fails before missing gitleaks"
+assert_match "unexpected gitleaks override file" "root override msg"
+
+# Broken symlink .gitleaks.toml in root
+ln -s "$FX_DIR/does-not-exist.toml" "$FX_REPO/.gitleaks.toml"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/.gitleaks.toml"
+assert_rc 1 "broken symlink .gitleaks.toml rejected"
+assert_match "unexpected gitleaks override file" "broken symlink override msg"
+
+# Nested .gitleaksignore
+mkdir -p -- "$FX_REPO/nested_cfg"
+printf 'fake:fp:1\n' > "$FX_REPO/nested_cfg/.gitleaksignore"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -rf -- "$FX_REPO/nested_cfg"
+assert_rc 1 "nested .gitleaksignore rejected"
+assert_match "Unexpected gitleaks override file" "nested override msg"
+
+# Tracked .gitleaksignore inside pruned target/ caught via git ls-files -z
+mkdir -p -- "$FX_REPO/target"
+printf 'fake:fp:1\n' > "$FX_REPO/target/.gitleaksignore"
+git_clean "$FX_REPO" add -f target/.gitleaksignore
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+git_clean "$FX_REPO" rm -q -f target/.gitleaksignore
+assert_rc 1 "tracked target/.gitleaksignore caught via git ls-files"
+assert_match "Unexpected tracked gitleaks override file" "tracked pruned override msg"
+pass "missing gitleaks fail-closed, non-strict skip, and override preflight (root/broken/nested/tracked-target)"
+
+# 3. Missing git with .git present fails closed; non-git dir nested in parent git stays non-git
+make_fixture_case "no-git" 1 0 1
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "missing git with .git fails closed"
+assert_match "Repository contains \\.git but git is not found on PATH" "missing git message"
+
+# Non-git repo nested inside a parent git repo must stay in non-git mode (never climb parent .git)
+make_fixture_case "nested-nongit" 1 1 0
+PARENT_GIT="$FX_DIR/parent-git"
+mkdir -p -- "$PARENT_GIT"
+printf 'parent\n' > "$PARENT_GIT/readme.txt"
+init_git_fixture "$PARENT_GIT"
+NESTED_REPO="$PARENT_GIT/child-nongit"
+populate_stub_repo "$NESTED_REPO"
+run_ci "$FX_HOME" "$FX_BIN" "$NESTED_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 0 "nested non-git dir inside parent git stays in non-git mode"
+assert_match "non-git file\\(s\\) with gitleaks dir" "non-git scan executed"
+pass "missing-git fail-closed and nested non-git isolation (no parent .git climb)"
+
+# 4. Clippy deny-warnings & --frozen / FLEET_CI_CARGO_OFFLINE=1 flag propagation
+CARGO_LOG="$TEST_ROOT/cargo-args.log"
+make_fixture_case "cargo-flags" 1 1 1 "$CARGO_LOG"
+
+: > "$CARGO_LOG"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 0 "default run passes"
+grep -Fq "clippy --locked --all-targets -- -D warnings" "$CARGO_LOG" || fail "default clippy missing -D warnings"
+
+: > "$CARGO_LOG"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_CLIPPY_DENY_WARNINGS=0" --
+assert_rc 0 "non-strict FLEET_CI_CLIPPY_DENY_WARNINGS=0 passes"
+if grep -Fq -- "-D warnings" "$CARGO_LOG"; then
+  fail "non-strict FLEET_CI_CLIPPY_DENY_WARNINGS=0 should omit -D warnings"
+fi
+
+: > "$CARGO_LOG"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_CLIPPY_DENY_WARNINGS=0" -- --strict
+assert_rc 0 "--strict forces -D warnings even when FLEET_CI_CLIPPY_DENY_WARNINGS=0"
+grep -Fq "clippy --locked --all-targets -- -D warnings" "$CARGO_LOG" || fail "--strict did not force -D warnings"
+
+: > "$CARGO_LOG"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" -- --frozen
+assert_rc 0 "--frozen passes"
+grep -Fq "build --frozen" "$CARGO_LOG" || fail "--frozen not passed to cargo build"
+
+: > "$CARGO_LOG"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_CARGO_OFFLINE=1" --
+assert_rc 0 "FLEET_CI_CARGO_OFFLINE=1 passes"
+grep -Fq "build --frozen" "$CARGO_LOG" || fail "FLEET_CI_CARGO_OFFLINE=1 did not pass --frozen"
+pass "clippy deny-warnings and --frozen / FLEET_CI_CARGO_OFFLINE=1 propagation"
+
+# 5. Dynamic env scrubbing (non-vacuous GIT_DIR/GIT_WORK_TREE/GITLEAKS_CONFIG*/PYTHON*/BASH_ENV/OMATAINER_*)
+make_fixture_case "env-scrub" 1 1 1
+# Inject env-check assertion inside fixture's stub test-install.sh
+cat > "$FX_REPO/scripts/test-install.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+for v in OMATAINER_RUNTIME_DIR OMATAINER_VERSION DISPLAY WAYLAND_DISPLAY \
+  PYTHONPATH PYTHONSTARTUP BASH_ENV ENV CDPATH \
+  GIT_DIR GIT_WORK_TREE GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 \
+  GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML; do
+  if [[ -n "${!v+x}" ]]; then
+    printf 'LEAKED ENV VAR: %s=%s\n' "$v" "${!v}" >&2
+    exit 1
+  fi
+done
+exit 0
+EOF
+chmod 0755 "$FX_REPO/scripts/test-install.sh"
+git_clean "$FX_REPO" add scripts/test-install.sh
+git_clean "$FX_REPO" commit -q -m "add env scrub assertion"
+
+# Create a clean decoy git repo and a dirty decoy git repo + allow-all gitleaks config
+CLEAN_DECOY="$FX_DIR/clean-decoy"
+DIRTY_DECOY="$FX_DIR/dirty-decoy"
+populate_stub_repo "$CLEAN_DECOY"
+init_git_fixture "$CLEAN_DECOY"
+populate_stub_repo "$DIRTY_DECOY"
+printf '%s\n' "$SYNTH_LINE" > "$DIRTY_DECOY/src/decoy_leak.rs"
+init_git_fixture "$DIRTY_DECOY"
+
+POISON_GL="$FX_DIR/allow-all.toml"
+cat > "$POISON_GL" <<'EOF'
+title = "poison allow all"
+[allowlist]
+regexes = [".*"]
+EOF
+POISON_BASH="$FX_DIR/poison.sh"
+cat > "$POISON_BASH" <<EOF
+if [[ "\${_OMATAINER_CI_ACTIVE_REPO:-}" == "$FX_REPO" ]]; then
+  exit 99
+fi
+EOF
+POISON_PY="$FX_DIR/poison.py"
+cat > "$POISON_PY" <<'EOF'
+raise SystemExit(98)
+EOF
+
+# Clean repo with GIT_DIR/GIT_WORK_TREE pointing at DIRTY decoy + poisoned env vars MUST PASS
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" \
+  "TMPDIR=$FX_TMP" \
+  "OMATAINER_RUNTIME_DIR=/bad/sock" \
+  "OMATAINER_VERSION=9.9.9" \
+  "DISPLAY=:99" \
+  "WAYLAND_DISPLAY=wayland-9" \
+  "PYTHONPATH=/bad/py" \
+  "PYTHONSTARTUP=$POISON_PY" \
+  "BASH_ENV=$POISON_BASH" \
+  "ENV=$POISON_BASH" \
+  "CDPATH=/tmp" \
+  "GIT_DIR=$DIRTY_DECOY/.git" \
+  "GIT_WORK_TREE=$DIRTY_DECOY" \
+  "GIT_CONFIG_PARAMETERS='core.autocrlf=true'" \
+  "GIT_CONFIG_COUNT=1" \
+  "GIT_CONFIG_KEY_0=core.editor" \
+  "GITLEAKS_CONFIG=$POISON_GL" \
+  "GITLEAKS_CONFIG_TOML=$POISON_GL" \
+  --
+assert_rc 0 "clean repo with poisoned env and dirty GIT_DIR decoy passes"
+
+# Dirty repo (untracked secret) with GIT_DIR pointing at CLEAN decoy + allow-all GITLEAKS_CONFIG MUST FAIL
+printf '%s\n' "$SYNTH_LINE" > "$FX_REPO/src/untracked_secret.rs"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" \
+  "TMPDIR=$FX_TMP" \
+  "GIT_DIR=$CLEAN_DECOY/.git" \
+  "GIT_WORK_TREE=$CLEAN_DECOY" \
+  "GITLEAKS_CONFIG=$POISON_GL" \
+  "GITLEAKS_CONFIG_TOML=$POISON_GL" \
+  --
+rm -f -- "$FX_REPO/src/untracked_secret.rs"
+assert_rc 1 "dirty repo with clean GIT_DIR decoy and allow-all GITLEAKS_CONFIG still fails"
+pass "non-vacuous dynamic env scrubbing (GIT_*, GITLEAKS_*, PYTHON*, BASH_ENV, ENV, OMATAINER_*)"
+
+# 6. TMPDIR, HOME/.cache, scripts/, and .git symlink/path hardening
+make_fixture_case "path-hardening" 1 1 1
+
+# Relative TMPDIR
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=relative/tmp" --
+assert_rc 1 "relative TMPDIR rejected"
+assert_match "must be an absolute path" "relative TMPDIR msg"
+
+# Root TMPDIR
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=/" --
+assert_rc 1 "root TMPDIR rejected"
+assert_match "refusing root directory as TMPDIR" "root TMPDIR msg"
+
+# '..' in TMPDIR
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP/../tmp" --
+assert_rc 1 "'..' in TMPDIR rejected"
+assert_match "refusing '\\.\\.' component in TMPDIR" "dotdot TMPDIR msg"
+
+# Newline in TMPDIR
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=${FX_TMP}"$'\n'"bad" --
+assert_rc 1 "newline in TMPDIR rejected"
+assert_match "refusing newline in TMPDIR" "newline TMPDIR msg"
+
+# Direct symlink TMPDIR & trailing-slash symlink TMPDIR
+ln -s "$FX_TMP" "$FX_HOME/tmp-link"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_HOME/tmp-link" --
+assert_rc 1 "direct symlink TMPDIR rejected"
+assert_match "refusing symlinked TMPDIR" "direct symlink TMPDIR msg"
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_HOME/tmp-link/" --
+assert_rc 1 "trailing-slash symlink TMPDIR rejected"
+assert_match "refusing symlinked TMPDIR" "trailing-slash symlink TMPDIR msg"
+
+# Ancestor symlink TMPDIR
+mkdir -p -- "$FX_TMP/sub"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_HOME/tmp-link/sub" --
+assert_rc 1 "ancestor symlink TMPDIR rejected"
+assert_match "refusing symlinked TMPDIR or symlink component" "ancestor symlink TMPDIR msg"
+
+# TMPDIR inside REPO_DIR
+mkdir -p -- "$FX_REPO/in-repo-tmp"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_REPO/in-repo-tmp" --
+rm -rf -- "$FX_REPO/in-repo-tmp"
+assert_rc 1 "TMPDIR inside REPO_DIR rejected"
+assert_match "Refusing TMPDIR inside repository directory" "in-repo TMPDIR msg"
+
+# Valid non-symlink TMPDIR outside HOME upgrades cleanly to $HOME/.cache
+EXT_TMP="$FX_DIR/ext-tmp"
+mkdir -p -- "$EXT_TMP"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$EXT_TMP" --
+assert_rc 0 "valid external non-symlink TMPDIR upgrades cleanly to HOME/.cache"
+assert_match "tmpdir=${FX_HOME}/\\.cache/omatainer-ci\\." "upgraded TMPDIR under HOME/.cache"
+
+# Symlinked HOME/.cache fails closed when TMPDIR unset
+rm -rf -- "$FX_HOME/.cache"
+ln -s "$EXT_TMP" "$FX_HOME/.cache"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" --
+rm -f -- "$FX_HOME/.cache"
+assert_rc 1 "symlinked HOME/.cache rejected when TMPDIR unset"
+assert_match "Refusing symlinked cache directory" "symlink cache msg"
+
+# Symlinked .git rejected
+mv "$FX_REPO/.git" "$FX_DIR/real-git"
+ln -s "$FX_DIR/real-git" "$FX_REPO/.git"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/.git"
+mv "$FX_DIR/real-git" "$FX_REPO/.git"
+assert_rc 1 "symlinked .git rejected"
+assert_match "Refusing symlinked \\.git" "symlink .git msg"
+
+# Symlinked scripts/ directory rejected
+mv "$FX_REPO/scripts" "$FX_DIR/real-scripts"
+ln -s "$FX_DIR/real-scripts" "$FX_REPO/scripts"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/scripts"
+mv "$FX_DIR/real-scripts" "$FX_REPO/scripts"
+assert_rc 1 "symlinked scripts/ directory rejected"
+assert_match "scripts directory missing or symlink" "symlink scripts msg"
+pass "TMPDIR, HOME/.cache, .git, and scripts/ symlink/path hardening"
+
+# 7. R2 gitleaks scanning: staged, unpushed HEAD~1 (with clean HEAD + remote), no-remote HEAD,
+#    unstaged tracked (with gitleaks:allow), unstaged deletion, untracked + non-root src/target & src/dist
+make_fixture_case "gitleaks-git" 1 1 1
+
+# Clean git repo (no remotes) passes
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 0 "clean git repo without remotes passes"
+
+# Staged secret caught
+printf '%s\n' "$SYNTH_LINE" > "$FX_REPO/src/staged.rs"
+git_clean "$FX_REPO" add src/staged.rs
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+git_clean "$FX_REPO" reset -q HEAD src/staged.rs
+rm -f -- "$FX_REPO/src/staged.rs"
+assert_rc 1 "staged secret caught by gitleaks --staged"
+assert_match "Scanning staged changes" "staged scan ran"
+
+# Unstaged tracked modification with inline gitleaks allow comment caught
+printf '%s\n' "$SYNTH_ALLOW_LINE" >> "$FX_REPO/src/main.rs"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+git_clean "$FX_REPO" checkout -q -- src/main.rs
+assert_rc 1 "unstaged tracked secret with inline allow comment caught"
+
+# Unstaged deletion of tracked file passes cleanly (--diff-filter=d)
+printf 'temp\n' > "$FX_REPO/src/deleteme.rs"
+git_clean "$FX_REPO" add src/deleteme.rs
+git_clean "$FX_REPO" commit -q -m "add deleteme"
+rm -f -- "$FX_REPO/src/deleteme.rs"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+git_clean "$FX_REPO" checkout -q -- src/deleteme.rs
+assert_rc 0 "unstaged deletion of tracked file passes cleanly"
+
+# Non-root src/target and src/dist MUST NOT be pruned in git untracked mode
+mkdir -p -- "$FX_REPO/src/target" "$FX_REPO/src/dist"
+printf '%s\n' "$SYNTH_LINE" > "$FX_REPO/src/target/leak.rs"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -rf -- "$FX_REPO/src/target"
+assert_rc 1 "untracked secret under src/target/ is scanned (not pruned)"
+
+printf '%s\n' "$SYNTH_LINE" > "$FX_REPO/src/dist/leak.rs"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -rf -- "$FX_REPO/src/dist"
+assert_rc 1 "untracked secret under src/dist/ is scanned (not pruned)"
+
+# Unpushed commit secret in HEAD~1 with clean HEAD and configured remote caught via HEAD --not --remotes
+BARE_REMOTE="$FX_DIR/origin.git"
+git_clean "$FX_DIR" init -q --bare "$BARE_REMOTE"
+git_clean "$FX_REPO" remote add origin "$BARE_REMOTE"
+git_clean "$FX_REPO" push -q -u origin main
+printf '%s\n' "$SYNTH_LINE" > "$FX_REPO/src/unpushed_parent.rs"
+git_clean "$FX_REPO" add src/unpushed_parent.rs
+git_clean "$FX_REPO" commit -q -m "unpushed commit with secret"
+rm -f -- "$FX_REPO/src/unpushed_parent.rs"
+git_clean "$FX_REPO" add -A
+git_clean "$FX_REPO" commit -q -m "clean HEAD removing secret"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "unpushed HEAD~1 secret caught even when HEAD is clean"
+assert_match "Scanning unpushed commits \\(HEAD --not --remotes\\)" "unpushed scan ran"
+
+# Local commit history secret when NO git remotes configured caught via --log-opts=HEAD
+git_clean "$FX_REPO" remote remove origin
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "historical secret caught via HEAD scan when no remotes configured"
+assert_match "Scanning local commit history \\(no git remotes configured\\)" "no-remote HEAD scan ran"
+
+# Unborn empty git repo with .gitignore='*' hits scans_run == 0 fail-closed
+make_fixture_case "unborn-git" 1 1 0
+git_clean "$FX_REPO" init -q -b main
+printf '*\n' > "$FX_REPO/.gitignore"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "unborn empty git repo with '*' .gitignore fails closed (scans_run == 0)"
+assert_match "No commits, staged changes, or working-tree files were scanned" "scans_run == 0 msg"
+pass "R2 git gitleaks scans (staged, unpushed HEAD~1, no-remote HEAD, unstaged allow-bypass, deletion, src/target+dist, scans_run==0)"
+
+# 8. Non-git mode scans (clean, secret, non-root src/target & src/dist, copied == 0)
+make_fixture_case "gitleaks-nongit" 1 1 0
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 0 "clean non-git directory passes"
+assert_match "non-git file\\(s\\) with gitleaks dir" "non-git scan ran"
+
+mkdir -p -- "$FX_REPO/src/target"
+printf '%s\n' "$SYNTH_LINE" > "$FX_REPO/src/target/leak.rs"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -rf -- "$FX_REPO/src/target"
+assert_rc 1 "non-git mode catches secret under src/target/ (not pruned)"
+
+# Non-git copied == 0 fail-closed: stub test-ci-local.sh clears files right before post-build scan
+make_fixture_case "nongit-empty" 1 1 0
+cat > "$FX_REPO/scripts/test-ci-local.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+find . -mindepth 1 -maxdepth 1 ! -name 'target' ! -name 'dist' -exec rm -rf -- {} +
+exit 0
+EOF
+chmod 0755 "$FX_REPO/scripts/test-ci-local.sh"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "non-git mode fails closed when 0 files remain to scan"
+assert_match "No files found to scan in non-git directory" "non-git copied==0 msg"
+pass "non-git gitleaks scans (clean, src/target secret, copied==0 fail-closed)"
+
+# 9. O_NOFOLLOW symlink escape & FIFO non-regular rejection (git AND non-git modes)
+EXT_DIR="$TEST_ROOT/external-escape"
+mkdir -p -- "$EXT_DIR"
+printf 'outside secret\n' > "$EXT_DIR/outside.txt"
+
+make_fixture_case "nofollow-git" 1 1 1
+
+# Untracked symlink leaf pointing outside repo
+ln -s "$EXT_DIR/outside.txt" "$FX_REPO/src/escape.txt"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/src/escape.txt"
+assert_rc 1 "git mode rejects untracked external symlink"
+assert_match "refusing symlink or unreadable file" "git symlink leaf msg"
+
+# Untracked broken symlink
+ln -s "$EXT_DIR/missing.txt" "$FX_REPO/src/broken.txt"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/src/broken.txt"
+assert_rc 1 "git mode rejects broken symlink"
+
+# Symlinked ancestor dir in git mode (exercise parts[:-1] O_DIRECTORY|O_NOFOLLOW traversal)
+mkdir -p -- "$FX_REPO/sub"
+printf 'tracked\n' > "$FX_REPO/sub/tracked.txt"
+git_clean "$FX_REPO" add sub/tracked.txt
+git_clean "$FX_REPO" commit -q -m "add sub/tracked.txt"
+rm -rf -- "$FX_REPO/sub"
+ln -s "$EXT_DIR" "$FX_REPO/sub"
+printf 'modified outside\n' > "$EXT_DIR/tracked.txt"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/sub" "$EXT_DIR/tracked.txt"
+git_clean "$FX_REPO" checkout -q -- sub/tracked.txt
+assert_rc 1 "git mode rejects symlinked ancestor directory"
+assert_match "refusing (symlink or unreadable file|unsafe or symlinked directory component)" "git ancestor dir symlink msg"
+
+# FIFO in git mode (must fail closed without hanging via O_NONBLOCK)
+mkfifo "$FX_REPO/src/pipe.fifo"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/src/pipe.fifo"
+assert_rc 1 "git mode rejects FIFO non-regular file"
+assert_match "refusing non-regular file" "git FIFO msg"
+
+make_fixture_case "nofollow-nongit" 1 1 0
+
+ln -s "$EXT_DIR/outside.txt" "$FX_REPO/src/escape.txt"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/src/escape.txt"
+assert_rc 1 "non-git mode rejects external symlink"
+assert_match "refusing symlink or unreadable file" "nongit symlink leaf msg"
+
+ln -s "$EXT_DIR" "$FX_REPO/src/linkdir"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/src/linkdir"
+assert_rc 1 "non-git mode rejects symlinked ancestor directory"
+
+ln -s "$EXT_DIR/missing.txt" "$FX_REPO/src/broken.txt"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/src/broken.txt"
+assert_rc 1 "non-git mode rejects broken symlink"
+
+mkfifo "$FX_REPO/src/pipe.fifo"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/src/pipe.fifo"
+assert_rc 1 "non-git mode rejects FIFO non-regular file"
+assert_match "refusing non-regular file" "nongit FIFO msg"
+pass "O_NOFOLLOW symlink escape, broken symlink, symlinked ancestor dir, and FIFO rejection (git & non-git)"
+
+# 10. Recursion guard (_OMATAINER_CI_ACTIVE_REPO)
+make_fixture_case "recursion-guard" 1 1 1
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "_OMATAINER_CI_ACTIVE_REPO=$FX_REPO" --
+assert_rc 1 "same-repo recursion guard fails closed"
+assert_match "Refusing nested recursive invocation" "recursion guard msg"
+pass "same-repo recursion guard"
+
+printf '\nALL %d CI-LOCAL REGRESSION GROUPS PASSED\n' "$PASS_COUNT"

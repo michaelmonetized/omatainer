@@ -102,7 +102,16 @@ pub struct FxChain {
 }
 
 impl FxChain {
+    fn safe_sr(sr: f32) -> f32 {
+        if sr.is_finite() && sr > 1.0 {
+            sr.clamp(1_000.0, 384_000.0)
+        } else {
+            48_000.0
+        }
+    }
+
     pub fn new(sr: f32) -> Self {
+        let sr = Self::safe_sr(sr);
         let mut chorus = Delay::new((sr * 0.05) as usize);
         chorus.time_samples = sr * 0.012;
         chorus.fb = 0.0;
@@ -130,64 +139,100 @@ impl FxChain {
     }
 
     pub fn tick(&mut self, x: f32, sr: f32) -> f32 {
-        let mut y = x;
+        let sr = Self::safe_sr(sr);
+        let mut y = if x.is_finite() { x } else { 0.0 };
+        if !self.env.is_finite() {
+            self.env = 0.0;
+        }
+        if !self.chorus_ph.is_finite() {
+            self.chorus_ph = 0.0;
+        }
         let slots = self.slots.clone();
         for s in &slots {
             if !s.on {
                 continue;
             }
+            let mix = if s.mix.is_finite() {
+                s.mix.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let p = [
+                if s.p[0].is_finite() {
+                    s.p[0].clamp(0.0, 1.0)
+                } else {
+                    0.5
+                },
+                if s.p[1].is_finite() {
+                    s.p[1].clamp(0.0, 1.0)
+                } else {
+                    0.5
+                },
+                if s.p[2].is_finite() {
+                    s.p[2].clamp(0.0, 1.0)
+                } else {
+                    0.5
+                },
+                if s.p[3].is_finite() {
+                    s.p[3].clamp(0.0, 1.0)
+                } else {
+                    0.5
+                },
+            ];
             let wet = match s.id {
                 FxId::Comp => {
                     self.env = self.env * 0.995 + y.abs() * 0.005;
-                    let thr = 0.05 + s.p[0] * 0.4;
+                    let thr = 0.05 + p[0] * 0.4;
                     let gr = if self.env > thr {
                         thr / self.env.max(1e-6)
                     } else {
                         1.0
                     };
-                    y * (1.0 - s.p[1] + s.p[1] * gr)
+                    y * (1.0 - p[1] + p[1] * gr)
                 }
                 FxId::Spread | FxId::Balance | FxId::Arp => y,
                 FxId::Reverb => {
-                    self.reverb.mix = s.mix;
+                    self.reverb.mix = mix;
                     self.reverb.tick(y)
                 }
                 FxId::Chorus => {
-                    self.chorus_ph = (self.chorus_ph + 0.7 / sr) % 1.0;
+                    self.chorus_ph = (self.chorus_ph + 0.7 / sr).rem_euclid(1.0);
                     self.chorus.time_samples =
                         sr * (0.008 + 0.006 * (self.chorus_ph * std::f32::consts::TAU).sin());
-                    self.chorus.mix = s.mix;
+                    self.chorus.mix = mix;
                     self.chorus.tick(y)
                 }
                 FxId::Delay => {
-                    self.delay.fb = s.p[1];
-                    self.delay.mix = s.mix;
+                    self.delay.fb = p[1].clamp(0.0, 0.95);
+                    self.delay.mix = mix;
                     self.delay.tick(y)
                 }
                 FxId::Gate => {
                     self.env = self.env * 0.98 + y.abs() * 0.02;
-                    if self.env < s.p[0] {
+                    if self.env < p[0] {
                         y * 0.05
                     } else {
                         y
                     }
                 }
-                FxId::Dist => (y * (1.0 + s.p[0] * 8.0)).tanh(),
+                FxId::Dist => (y * (1.0 + p[0] * 8.0)).tanh(),
                 FxId::Filter => {
-                    let morph = s.p[0];
-                    let cut = 120.0 + s.p[1] * 8000.0;
+                    let morph = p[0];
+                    let cut = 120.0 + p[1] * 8000.0;
                     self.svf.process(y, cut, 0.35, sr, morph)
                 }
-                FxId::Eq3 => eq_n(&mut self.eq_lp, y, s.p, 3),
-                FxId::Eq5 => eq_n(&mut self.eq_lp, y, s.p, 5),
-                FxId::Eq8 => eq_n(&mut self.eq_lp, y, s.p, 8),
+                FxId::Eq3 => eq_n(&mut self.eq_lp, y, p, 3),
+                FxId::Eq5 => eq_n(&mut self.eq_lp, y, p, 5),
+                FxId::Eq8 => eq_n(&mut self.eq_lp, y, p, 8),
             };
-            y = y * (1.0 - s.mix) + wet * s.mix;
+            let next = y * (1.0 - mix) + wet * mix;
+            y = if next.is_finite() { next } else { 0.0 };
         }
         y
     }
 
     pub fn tick_stereo(&mut self, x: f32, sr: f32) -> (f32, f32) {
+        let sr = Self::safe_sr(sr);
         let y = self.tick(x, sr);
         let w = self.width();
         self.haas.time_samples = (w - 0.5).abs() * sr * 0.012;
@@ -211,14 +256,26 @@ impl FxChain {
         self.slots
             .iter()
             .find(|s| s.id == FxId::Spread && s.on)
-            .map(|s| s.p[0])
+            .map(|s| {
+                if s.p[0].is_finite() {
+                    s.p[0].clamp(0.0, 1.0)
+                } else {
+                    0.5
+                }
+            })
             .unwrap_or(0.5)
     }
     pub fn balance(&self) -> f32 {
         self.slots
             .iter()
             .find(|s| s.id == FxId::Balance && s.on)
-            .map(|s| s.p[0])
+            .map(|s| {
+                if s.p[0].is_finite() {
+                    s.p[0].clamp(0.0, 1.0)
+                } else {
+                    0.5
+                }
+            })
             .unwrap_or(0.5)
     }
 }
@@ -240,4 +297,40 @@ fn eq_n(lp: &mut [crate::engine::dsp::OnePole; 8], x: f32, p: [f32; 4], n: usize
         acc += band * (0.25 + g * 1.5);
     }
     acc
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fx_chain_stays_finite_across_all_devices_with_nan_params_and_bad_sr() {
+        let mut chain = FxChain::new(0.0);
+        for &id in FxId::all() {
+            let mut slot = FxSlot::new(id);
+            slot.mix = f32::NAN;
+            slot.p = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 2.5];
+            chain.slots.push(slot);
+        }
+        assert!((0.0..=1.0).contains(&chain.width()));
+        assert!((0.0..=1.0).contains(&chain.balance()));
+        for x in [f32::NAN, f32::INFINITY, 0.75, -0.5] {
+            let (l, r) = chain.tick_stereo(x, 0.0);
+            assert!(
+                l.is_finite() && r.is_finite(),
+                "non-finite stereo: {l}, {r}"
+            );
+        }
+
+        // Valid mix with extreme delay feedback stays bounded and finite
+        let mut dchain = FxChain::new(f32::INFINITY);
+        let mut dslot = FxSlot::new(FxId::Delay);
+        dslot.mix = 1.0;
+        dslot.p[1] = 10.0;
+        dchain.slots.push(dslot);
+        for _ in 0..256 {
+            let y = dchain.tick(0.5, 48000.0);
+            assert!(y.is_finite());
+        }
+    }
 }

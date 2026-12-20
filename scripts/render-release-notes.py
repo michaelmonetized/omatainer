@@ -35,8 +35,14 @@ def extract_changelog_section(changelog_text: str, version: str) -> tuple[str, s
 
     heading_re = re.compile(r"^## \[([^\]]+)\]")
     ref_link_re = re.compile(r"^\[([^\]]+)\]:\s+https?://")
+    in_fence = False
 
     for i, line in enumerate(lines):
+        if line.strip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
         m = heading_re.match(line)
         if m:
             found_ver = m.group(1)
@@ -180,12 +186,17 @@ def render_from_override(tag: str, override_text: str) -> tuple[str, str]:
     """Strip maintainer checklist from `---` onward and strip duplicate leading H1."""
     out_lines: list[str] = []
     title = f"Omatainer {tag}"
+    found_title = False
     for line in override_text.splitlines():
         if re.match(r"^---\s*$", line):
             break
-        if not out_lines and line.startswith("# "):
-            title = line[2:].strip()
-            continue
+        if not found_title and not any(item.strip() for item in out_lines):
+            if not line.strip():
+                continue
+            if line.startswith("# "):
+                title = line[2:].strip()
+                found_title = True
+                continue
         out_lines.append(line)
     body = "\n".join(out_lines).strip() + "\n"
     return title, body
@@ -319,14 +330,38 @@ def main() -> int:
         sys.stderr.write(f"error: invalid or missing --tag '{args.tag}'\n")
         return 1
 
-    override_path = Path(args.drafts_dir) / f"release-notes-{args.tag}.md"
-    if override_path.is_file() and not override_path.is_symlink():
-        title, body = render_from_override(args.tag, override_path.read_text(encoding="utf-8"))
-    else:
-        changelog_text = Path(args.changelog).read_text(encoding="utf-8")
-        title, body = render_from_changelog(args.tag, changelog_text)
+    for out_arg in (args.output_title, args.output_body):
+        if out_arg:
+            out_p = Path(out_arg)
+            if out_p.is_symlink() or (out_p.exists() and not out_p.is_file()):
+                sys.stderr.write(f"error: refusing symlink or non-regular output path: {out_arg}\n")
+                return 1
 
-    validate_rendered(title, body)
+    drafts_dir = Path(args.drafts_dir)
+    if drafts_dir.is_symlink():
+        sys.stderr.write(f"error: refusing symlinked --drafts-dir: {args.drafts_dir}\n")
+        return 1
+
+    override_path = drafts_dir / f"release-notes-{args.tag}.md"
+    if override_path.is_symlink():
+        sys.stderr.write(f"error: refusing symlinked release notes override: {override_path}\n")
+        return 1
+
+    try:
+        if override_path.is_file():
+            title, body = render_from_override(args.tag, override_path.read_text(encoding="utf-8"))
+        else:
+            changelog_path = Path(args.changelog)
+            if changelog_path.is_symlink() or not changelog_path.is_file():
+                sys.stderr.write(f"error: missing or symlinked changelog: {args.changelog}\n")
+                return 1
+            changelog_text = changelog_path.read_text(encoding="utf-8")
+            title, body = render_from_changelog(args.tag, changelog_text)
+
+        validate_rendered(title, body)
+    except (OSError, ValueError) as exc:
+        sys.stderr.write(f"error: {exc}\n")
+        return 1
 
     if args.output_title:
         Path(args.output_title).parent.mkdir(parents=True, exist_ok=True)

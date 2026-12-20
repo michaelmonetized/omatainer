@@ -18,6 +18,33 @@ pub const SCENES: usize = 8;
 pub const DECKS: usize = 2;
 pub const HOTCUES: usize = 8;
 
+#[inline]
+fn finite_or(x: f32, fallback: f32) -> f32 {
+    if x.is_finite() {
+        x
+    } else {
+        fallback
+    }
+}
+
+#[inline]
+fn safe_sr_f32(sr: f32) -> f32 {
+    if sr.is_finite() && sr > 0.0 {
+        sr.clamp(8_000.0, 384_000.0)
+    } else {
+        48_000.0
+    }
+}
+
+#[inline]
+fn safe_bpm(bpm: f32) -> f32 {
+    if bpm.is_finite() && bpm > 1.0 {
+        bpm.clamp(40.0, 240.0)
+    } else {
+        120.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum View {
     Session,
@@ -584,6 +611,7 @@ impl RtEngine {
         cmd_rx: crossbeam_channel::Receiver<Command>,
         snap: Arc<Mutex<Snapshot>>,
     ) -> Self {
+        let sr = safe_sr_f32(sr);
         let drums = build_kit(sr as u32);
         let names = [
             "Drums", "Bass", "Keys", "Pad", "Perc", "Vocal", "FX", "Spare",
@@ -669,6 +697,10 @@ impl RtEngine {
     }
 
     pub fn set_sample_rate(&mut self, sr: u32) {
+        if sr == 0 {
+            return;
+        }
+        let sr = sr.clamp(8_000, 384_000);
         if (sr as f32 - self.sr).abs() < 1.0 {
             return;
         }
@@ -964,67 +996,81 @@ impl RtEngine {
         let playing = self.tracks[ti].playing;
         if let Some(p) = playing {
             let scene = p.scene as usize;
-            let clip_bars = self.tracks[ti].clips[scene].bars.max(0.25) as f64;
-            let clip_beats = clip_bars * 4.0;
-            let local = (self.beat - p.start_beat).rem_euclid(clip_beats);
-            let prev = self.tracks[ti]
-                .playing
-                .map(|x| x.last_beat)
-                .unwrap_or(local);
-            // trigger notes that crossed
-            if self.tracks[ti].clips[scene].kind == ClipKind::Midi && !silent {
-                let notes = self.tracks[ti].clips[scene].notes.clone();
-                let kind = self.tracks[ti].kind;
-                let arp = self.tracks[ti]
-                    .fx
-                    .slots
-                    .iter()
-                    .any(|s| s.id == fx::FxId::Arp && s.on);
-                if arp {
-                    let mut chord: Vec<u8> = notes
-                        .iter()
-                        .filter(|n| local >= n.start as f64 && local < (n.start + n.len) as f64)
-                        .map(|n| n.pitch)
-                        .collect();
-                    chord.sort_unstable();
-                    chord.dedup();
-                    let step = (local * 4.0).floor() as i64;
-                    let prev_step = (prev * 4.0).floor() as i64;
-                    if step != prev_step {
-                        if let Some(old) = self.tracks[ti].arp_note.take() {
-                            self.tracks[ti].poly.note_off(old);
-                        }
-                        if !chord.is_empty() {
-                            let pitch = chord[step.rem_euclid(chord.len() as i64) as usize];
-                            if kind == 0 {
-                                self.trig_drum(ti, pitch, 1.0);
-                            } else {
-                                self.tracks[ti].poly.note_on(pitch, 0.9);
-                            }
-                            self.tracks[ti].arp_note = Some(pitch);
-                        }
-                    }
+            if scene >= SCENES {
+                self.tracks[ti].playing = None;
+            } else {
+                let raw_bars = self.tracks[ti].clips[scene].bars;
+                let clip_bars = if raw_bars.is_finite() {
+                    raw_bars.clamp(0.25, 256.0)
                 } else {
-                    for n in notes {
-                        if crossed(prev, local, n.start as f64, clip_beats) {
-                            if kind == 0 {
-                                self.trig_drum(ti, n.pitch, n.vel as f32 / 127.0);
-                            } else {
-                                self.tracks[ti].poly.note_on(n.pitch, n.vel as f32 / 127.0);
+                    1.0
+                } as f64;
+                let clip_beats = clip_bars * 4.0;
+                let local = (self.beat - p.start_beat).rem_euclid(clip_beats);
+                let prev = self.tracks[ti]
+                    .playing
+                    .map(|x| x.last_beat)
+                    .unwrap_or(local);
+                // trigger notes that crossed
+                if self.tracks[ti].clips[scene].kind == ClipKind::Midi && !silent {
+                    let notes = self.tracks[ti].clips[scene].notes.clone();
+                    let kind = self.tracks[ti].kind;
+                    let arp = self.tracks[ti]
+                        .fx
+                        .slots
+                        .iter()
+                        .any(|s| s.id == fx::FxId::Arp && s.on);
+                    if arp {
+                        let mut chord: Vec<u8> = notes
+                            .iter()
+                            .filter(|n| {
+                                n.start.is_finite()
+                                    && n.len.is_finite()
+                                    && local >= n.start as f64
+                                    && local < (n.start + n.len) as f64
+                            })
+                            .map(|n| n.pitch)
+                            .collect();
+                        chord.sort_unstable();
+                        chord.dedup();
+                        let step = (local * 4.0).floor() as i64;
+                        let prev_step = (prev * 4.0).floor() as i64;
+                        if step != prev_step {
+                            if let Some(old) = self.tracks[ti].arp_note.take() {
+                                self.tracks[ti].poly.note_off(old);
+                            }
+                            if !chord.is_empty() {
+                                let pitch = chord[step.rem_euclid(chord.len() as i64) as usize];
+                                if kind == 0 {
+                                    self.trig_drum(ti, pitch, 1.0);
+                                } else {
+                                    self.tracks[ti].poly.note_on(pitch, 0.9);
+                                }
+                                self.tracks[ti].arp_note = Some(pitch);
                             }
                         }
-                        let end = n.start as f64 + n.len as f64;
-                        if kind != 0 && crossed(prev, local, end, clip_beats) {
-                            self.tracks[ti].poly.note_off(n.pitch);
+                    } else {
+                        for n in notes {
+                            if crossed(prev, local, n.start as f64, clip_beats) {
+                                if kind == 0 {
+                                    self.trig_drum(ti, n.pitch, n.vel as f32 / 127.0);
+                                } else {
+                                    self.tracks[ti].poly.note_on(n.pitch, n.vel as f32 / 127.0);
+                                }
+                            }
+                            let end = n.start as f64 + n.len as f64;
+                            if kind != 0 && crossed(prev, local, end, clip_beats) {
+                                self.tracks[ti].poly.note_off(n.pitch);
+                            }
                         }
                     }
                 }
-            }
-            if let Some(p) = self.tracks[ti].playing.as_mut() {
-                let wrapped = local + 0.0001 < p.last_beat;
-                p.last_beat = local;
-                if wrapped && !p.looping {
-                    self.tracks[ti].playing = None;
+                if let Some(p) = self.tracks[ti].playing.as_mut() {
+                    let wrapped = local + 0.0001 < p.last_beat;
+                    p.last_beat = local;
+                    if wrapped && !p.looping {
+                        self.tracks[ti].playing = None;
+                    }
                 }
             }
         }
@@ -1037,8 +1083,8 @@ impl RtEngine {
             }
             s = self.tracks[ti].eq.tick(s);
             let (fl, fr) = self.tracks[ti].fx.tick_stereo(s, self.sr);
-            let g = self.tracks[ti].gain;
-            let pan = self.tracks[ti].pan;
+            let g = finite_or(self.tracks[ti].gain, 0.0).clamp(0.0, 1.5);
+            let pan = finite_or(self.tracks[ti].pan, 0.0).clamp(-1.0, 1.0);
             let gl = (1.0 - pan.max(0.0)).sqrt() * g;
             let gr = (1.0 + pan.min(0.0)).sqrt() * g;
             self.tracks[ti].meter = self.tracks[ti].meter * 0.93 + s.abs() * 0.07;
@@ -1046,7 +1092,7 @@ impl RtEngine {
         } else if self.tracks[ti].kind != 0 {
             let _ = self.tracks[ti].poly.tick(self.sr);
         }
-        let pan = self.tracks[ti].pan;
+        let pan = finite_or(self.tracks[ti].pan, 0.0).clamp(-1.0, 1.0);
         let gl = (1.0 - pan.max(0.0)).sqrt();
         let gr = (1.0 + pan.min(0.0)).sqrt();
         self.tracks[ti].meter = self.tracks[ti].meter * 0.93 + s.abs() * 0.07;
@@ -1077,10 +1123,17 @@ impl RtEngine {
         let sr = self.sr as f64;
         for slot in self.tracks[ti].drum_pos.iter_mut() {
             if let Some((idx, pos)) = slot {
-                let samp = &samples[*idx];
+                if !pos.is_finite() {
+                    *slot = None;
+                    continue;
+                }
+                let Some(samp) = samples.get(*idx) else {
+                    *slot = None;
+                    continue;
+                };
                 let (l, _) = samp.at(*pos);
                 s += l;
-                *pos += samp.sr as f64 / sr;
+                *pos += samp.sr.max(1) as f64 / sr;
                 if *pos >= samp.frames() as f64 {
                     *slot = None;
                 }
@@ -1093,10 +1146,19 @@ impl RtEngine {
         let sr = self.sr as f64;
         {
             let d = &mut self.decks[di];
+            if !d.pos.is_finite() {
+                d.pos = 0.0;
+            }
+            if !d.rate.is_finite() {
+                d.rate = 0.0;
+            }
+            if !d.scratch.is_finite() {
+                d.scratch = 0.0;
+            }
             if d.sync {
                 if let Some(a) = &d.audio {
-                    if a.bpm > 1.0 {
-                        d.target_rate = d.sync_bpm / a.bpm;
+                    if a.bpm.is_finite() && a.bpm > 1.0 && d.sync_bpm.is_finite() {
+                        d.target_rate = (d.sync_bpm / a.bpm).clamp(0.1, 4.0);
                     }
                 }
             } else {
@@ -1109,9 +1171,10 @@ impl RtEngine {
                 d.scratch *= 0.85;
             }
             if d.playing || d.touching {
-                d.pos += d.rate as f64 * (d.audio.as_ref().map(|a| a.sr as f64).unwrap_or(sr) / sr);
+                d.pos += d.rate as f64
+                    * (d.audio.as_ref().map(|a| a.sr.max(1) as f64).unwrap_or(sr) / sr);
             }
-            if d.loop_on && d.loop_len > 1.0 {
+            if d.loop_on && d.loop_len.is_finite() && d.loop_len > 1.0 && d.loop_start.is_finite() {
                 if d.pos >= d.loop_start + d.loop_len {
                     d.pos = d.loop_start + (d.pos - d.loop_start) % d.loop_len;
                 }
@@ -1120,7 +1183,7 @@ impl RtEngine {
                 }
             }
             if let Some(a) = &d.audio {
-                if d.pos >= a.frames() as f64 {
+                if !d.pos.is_finite() || d.pos >= a.frames() as f64 {
                     d.pos = 0.0;
                     if !d.loop_on {
                         d.playing = false;
@@ -1139,12 +1202,12 @@ impl RtEngine {
         } else {
             (0.0, 0.0)
         };
-        let g = self.decks[di].gain;
+        let g = finite_or(self.decks[di].gain, 0.0).clamp(0.0, 1.5);
         l *= g;
         r *= g;
         l = self.decks[di].eq.tick(l);
         r = self.decks[di].eq.tick(r);
-        let f = self.decks[di].filter_amt;
+        let f = finite_or(self.decks[di].filter_amt, 0.5).clamp(0.0, 1.0);
         if (f - 0.5).abs() > 0.03 {
             let morph = if f < 0.5 { 0.0 } else { 1.0 };
             let amt = (f - 0.5).abs() * 2.0;
@@ -1162,8 +1225,17 @@ impl RtEngine {
         let Some(a) = self.decks[di].audio.clone() else {
             return (0.0, 0.0);
         };
-        let asr = a.sr as f64 / sr;
+        let asr = a.sr.max(1) as f64 / sr;
         let d = &mut self.decks[di];
+        if !d.grain_i.is_finite() {
+            d.grain_i = 0.0;
+        }
+        if !d.grain_origin.is_finite() {
+            d.grain_origin = d.pos;
+        }
+        if !d.prev_origin.is_finite() {
+            d.prev_origin = d.pos;
+        }
         if !d.playing && !d.touching {
             return a.at(d.pos);
         }
@@ -1187,10 +1259,14 @@ impl RtEngine {
         let sr = self.sr as f64;
         for slot in self.pad_voices.iter_mut() {
             if let Some((samp, pos, rate)) = slot {
+                if !pos.is_finite() || !rate.is_finite() || *rate <= 0.0 {
+                    *slot = None;
+                    continue;
+                }
                 let (a, b) = samp.at(*pos);
                 l += a;
                 r += b;
-                *pos += (*rate as f64) * samp.sr as f64 / sr;
+                *pos += (*rate as f64) * samp.sr.max(1) as f64 / sr;
                 if *pos >= samp.frames() as f64 {
                     *slot = None;
                 }
@@ -1227,23 +1303,35 @@ impl RtEngine {
             }
             Command::Record => self.recording = !self.recording,
             Command::Tap(t) => {
+                self.tap.retain(|x| {
+                    t.checked_duration_since(*x)
+                        .is_some_and(|d| d < Duration::from_secs(3))
+                });
                 self.tap.push(t);
-                self.tap
-                    .retain(|x| t.duration_since(*x) < Duration::from_secs(3));
                 if self.tap.len() >= 2 {
                     let dts: Vec<f32> = self
                         .tap
                         .windows(2)
-                        .map(|w| w[1].duration_since(w[0]).as_secs_f32())
+                        .filter_map(|w| w[1].checked_duration_since(w[0]).map(|d| d.as_secs_f32()))
                         .collect();
-                    let avg = dts.iter().sum::<f32>() / dts.len() as f32;
-                    if avg > 0.2 && avg < 1.5 {
-                        self.bpm = (60.0 / avg).clamp(60.0, 200.0);
+                    if !dts.is_empty() {
+                        let avg = dts.iter().sum::<f32>() / dts.len() as f32;
+                        if avg > 0.2 && avg < 1.5 {
+                            self.bpm = (60.0 / avg).clamp(60.0, 200.0);
+                        }
                     }
                 }
             }
-            Command::SetBpm(b) => self.bpm = b.clamp(40.0, 240.0),
-            Command::NudgeBpm(d) => self.bpm = (self.bpm + d).clamp(40.0, 240.0),
+            Command::SetBpm(b) => {
+                if b.is_finite() {
+                    self.bpm = b.clamp(40.0, 240.0);
+                }
+            }
+            Command::NudgeBpm(d) => {
+                if d.is_finite() {
+                    self.bpm = (self.bpm + d).clamp(40.0, 240.0);
+                }
+            }
             Command::LaunchClip { track, scene } => {
                 let t = track as usize;
                 let s = scene as usize;
@@ -1321,16 +1409,19 @@ impl RtEngine {
                     let target_bpm = self.decks[other]
                         .audio
                         .as_ref()
-                        .map(|a| a.bpm.max(1.0) * self.decks[other].pitch_rate())
-                        .unwrap_or(self.bpm.max(1.0));
+                        .map(|a| safe_bpm(a.bpm) * self.decks[other].pitch_rate())
+                        .unwrap_or_else(|| safe_bpm(self.bpm));
                     self.decks[di].sync_bpm = target_bpm;
                 }
             }
             Command::DeckJog { deck, delta } => {
+                if !delta.is_finite() {
+                    return;
+                }
                 let d = &mut self.decks[deck as usize % DECKS];
                 if d.touching || !d.playing {
-                    d.pos += delta as f64 * 400.0;
-                    d.scratch = delta * 18.0;
+                    d.pos = (d.pos + delta as f64 * 400.0).max(0.0);
+                    d.scratch = (delta * 18.0).clamp(-32.0, 32.0);
                 } else {
                     d.rate = (d.target_rate + delta * 0.15).clamp(0.0, 4.0);
                 }
@@ -1342,9 +1433,14 @@ impl RtEngine {
                 }
             }
             Command::DeckPitch { deck, value } => {
-                self.decks[deck as usize % DECKS].pitch = value.clamp(0.0, 1.0);
+                if value.is_finite() {
+                    self.decks[deck as usize % DECKS].pitch = value.clamp(0.0, 1.0);
+                }
             }
             Command::DeckGain { deck, value } => {
+                if !value.is_finite() {
+                    return;
+                }
                 let d = &mut self.decks[deck as usize % DECKS];
                 d.eq_store[3] = value.clamp(0.0, 1.5);
                 if !d.eq_cut[3] {
@@ -1352,10 +1448,14 @@ impl RtEngine {
                 }
             }
             Command::DeckEq { deck, band, value } => {
+                if band >= 3 || !value.is_finite() {
+                    return;
+                }
                 let g = eq_gain(value);
                 let d = &mut self.decks[deck as usize % DECKS];
-                d.eq_store[band as usize % 4] = g;
-                if !d.eq_cut[band as usize % 4] && (d.eq_solo < 0 || d.eq_solo == band as i8) {
+                let bi = band as usize;
+                d.eq_store[bi] = g;
+                if !d.eq_cut[bi] && (d.eq_solo < 0 || d.eq_solo == band as i8) {
                     match band {
                         0 => d.eq.low_g = g,
                         1 => d.eq.mid_g = g,
@@ -1364,7 +1464,9 @@ impl RtEngine {
                 }
             }
             Command::DeckFilter { deck, value } => {
-                self.decks[deck as usize % DECKS].filter_amt = value.clamp(0.0, 1.0);
+                if value.is_finite() {
+                    self.decks[deck as usize % DECKS].filter_amt = value.clamp(0.0, 1.0);
+                }
             }
             Command::DeckPfl { deck } => {
                 let d = &mut self.decks[deck as usize % DECKS];
@@ -1386,40 +1488,44 @@ impl RtEngine {
                 }
             }
             Command::DeckLoop { deck, beats } => {
+                if !beats.is_finite() || beats <= 0.0 {
+                    return;
+                }
+                let beats = beats.min(256.0);
                 let spb = self.decks[deck as usize % DECKS]
                     .audio
                     .as_ref()
-                    .map(|a| a.sr as f64 * 60.0 / a.bpm.max(1.0) as f64)
-                    .unwrap_or(self.sr as f64 * 60.0 / self.bpm as f64);
+                    .map(|a| a.sr.max(1) as f64 * 60.0 / safe_bpm(a.bpm) as f64)
+                    .unwrap_or(self.sr as f64 * 60.0 / safe_bpm(self.bpm) as f64);
                 let d = &mut self.decks[deck as usize % DECKS];
                 if d.loop_on {
                     d.loop_on = false;
                 } else {
                     d.loop_on = true;
                     d.loop_start = d.pos;
-                    d.loop_len = beats as f64 * spb;
+                    d.loop_len = (beats as f64 * spb).max(64.0);
                 }
             }
             Command::DeckLoopIn { deck } => {
                 let spb = self.decks[deck as usize % DECKS]
                     .audio
                     .as_ref()
-                    .map(|a| a.sr as f64 * 60.0 / a.bpm.max(1.0) as f64)
-                    .unwrap_or(self.sr as f64 * 60.0 / self.bpm as f64);
+                    .map(|a| a.sr.max(1) as f64 * 60.0 / safe_bpm(a.bpm) as f64)
+                    .unwrap_or(self.sr as f64 * 60.0 / safe_bpm(self.bpm) as f64);
                 let q = self.quantize;
                 let d = &mut self.decks[deck as usize % DECKS];
                 let mut pos = d.pos;
                 if q {
                     pos = (pos / spb).round() * spb;
                 }
-                d.loop_start = pos;
+                d.loop_start = pos.max(0.0);
             }
             Command::DeckLoopOut { deck } => {
                 let spb = self.decks[deck as usize % DECKS]
                     .audio
                     .as_ref()
-                    .map(|a| a.sr as f64 * 60.0 / a.bpm.max(1.0) as f64)
-                    .unwrap_or(self.sr as f64 * 60.0 / self.bpm as f64);
+                    .map(|a| a.sr.max(1) as f64 * 60.0 / safe_bpm(a.bpm) as f64)
+                    .unwrap_or(self.sr as f64 * 60.0 / safe_bpm(self.bpm) as f64);
                 let q = self.quantize;
                 let d = &mut self.decks[deck as usize % DECKS];
                 let mut pos = d.pos;
@@ -1443,7 +1549,7 @@ impl RtEngine {
             Command::DeckAudio { deck, audio } => {
                 let d = &mut self.decks[deck as usize % DECKS];
                 d.title = audio.name.clone();
-                d.bpm = audio.bpm;
+                d.bpm = safe_bpm(audio.bpm);
                 d.pos = 0.0;
                 d.cue_pos = 0.0;
                 d.playing = false;
@@ -1467,6 +1573,9 @@ impl RtEngine {
                 });
             }
             Command::DeckSeek { deck, frac } => {
+                if !frac.is_finite() {
+                    return;
+                }
                 let d = &mut self.decks[deck as usize % DECKS];
                 let frames = d.audio.as_ref().map(|a| a.frames() as f64).unwrap_or(0.0);
                 d.pos = (frac.clamp(0.0, 1.0) as f64 * frames).max(0.0);
@@ -1476,16 +1585,28 @@ impl RtEngine {
                 let _ = deck;
                 // UI resolves the path and sends DeckAudio
             }
-            Command::Xfader(v) => self.xfader = v.clamp(0.0, 1.0),
-            Command::Master(v) => self.master = v.clamp(0.0, 1.5),
-            Command::CueMix(v) => self.cue_mix = v.clamp(0.0, 1.0),
+            Command::Xfader(v) => {
+                if v.is_finite() {
+                    self.xfader = v.clamp(0.0, 1.0);
+                }
+            }
+            Command::Master(v) => {
+                if v.is_finite() {
+                    self.master = v.clamp(0.0, 1.5);
+                }
+            }
+            Command::CueMix(v) => {
+                if v.is_finite() {
+                    self.cue_mix = v.clamp(0.0, 1.0);
+                }
+            }
             Command::TrackGain { track, value } => {
-                if (track as usize) < self.tracks.len() {
+                if value.is_finite() && (track as usize) < self.tracks.len() {
                     self.tracks[track as usize].gain = value.clamp(0.0, 1.5);
                 }
             }
             Command::TrackPan { track, value } => {
-                if (track as usize) < self.tracks.len() {
+                if value.is_finite() && (track as usize) < self.tracks.len() {
                     self.tracks[track as usize].pan = (value * 2.0 - 1.0).clamp(-1.0, 1.0);
                 }
             }
@@ -1576,7 +1697,9 @@ impl RtEngine {
                 }
             }
             Command::FxWet { slot, value } => {
-                self.fx_wet[slot as usize % 3] = value.clamp(0.0, 1.0);
+                if value.is_finite() {
+                    self.fx_wet[slot as usize % 3] = value.clamp(0.0, 1.0);
+                }
             }
             Command::FxSelect { slot } => {
                 let i = slot as usize % 3;
@@ -1586,7 +1709,11 @@ impl RtEngine {
                     FxKind::Filter => FxKind::Echo,
                 };
             }
-            Command::Quant(q) => self.quant = q,
+            Command::Quant(q) => {
+                if q.is_finite() {
+                    self.quant = q.clamp(0.0, 16.0);
+                }
+            }
             Command::Metronome => self.metronome = !self.metronome,
             Command::LearnCapture { .. } => {}
             Command::ToggleQuant => {
@@ -1594,9 +1721,16 @@ impl RtEngine {
                 self.quant = if self.quantize { 1.0 } else { 0.0 };
             }
             Command::DeckLoopDouble { deck } => {
+                let fallback_max = self.sr as f64 * 600.0;
                 let d = &mut self.decks[deck as usize % DECKS];
                 if d.loop_on {
-                    d.loop_len *= 2.0;
+                    let max_len = d
+                        .audio
+                        .as_ref()
+                        .map(|a| a.frames() as f64)
+                        .unwrap_or(fallback_max)
+                        .max(64.0);
+                    d.loop_len = (d.loop_len * 2.0).min(max_len);
                 }
             }
             Command::DeckLoopHalf { deck } => {
@@ -1609,15 +1743,15 @@ impl RtEngine {
                 let spb = self.decks[deck as usize % DECKS]
                     .audio
                     .as_ref()
-                    .map(|a| a.sr as f64 * 60.0 / a.bpm.max(1.0) as f64)
-                    .unwrap_or(self.sr as f64 * 60.0 / self.bpm as f64);
+                    .map(|a| a.sr.max(1) as f64 * 60.0 / safe_bpm(a.bpm) as f64)
+                    .unwrap_or(self.sr as f64 * 60.0 / safe_bpm(self.bpm) as f64);
                 let q = self.quantize;
                 let d = &mut self.decks[deck as usize % DECKS];
                 let mut pos = d.pos;
                 if q {
                     pos = (pos / spb).round() * spb;
                 }
-                d.loop_start = pos;
+                d.loop_start = pos.max(0.0);
                 d.loop_len = 4.0 * 4.0 * spb;
                 d.loop_on = true;
             }
@@ -1627,16 +1761,17 @@ impl RtEngine {
                 let Some(af) = self.decks[fav].audio.clone() else {
                     return;
                 };
-                let target_bpm = af.bpm.max(1.0) * self.decks[fav].pitch_rate();
+                let fav_bpm = safe_bpm(af.bpm);
+                let target_bpm = fav_bpm * self.decks[fav].pitch_rate();
                 self.decks[oth].sync = true;
                 self.decks[oth].sync_bpm = target_bpm;
                 if self.decks[fav].playing && self.decks[oth].playing {
                     if let Some(ao) = self.decks[oth].audio.clone() {
-                        let spb_f = af.sr as f64 * 60.0 / af.bpm.max(1.0) as f64;
-                        let spb_o = ao.sr as f64 * 60.0 / ao.bpm.max(1.0) as f64;
+                        let spb_f = af.sr.max(1) as f64 * 60.0 / fav_bpm as f64;
+                        let spb_o = ao.sr.max(1) as f64 * 60.0 / safe_bpm(ao.bpm) as f64;
                         let phase = self.decks[fav].pos.rem_euclid(spb_f) / spb_f;
                         let bar = (self.decks[oth].pos / spb_o).floor();
-                        self.decks[oth].pos = (bar + phase) * spb_o;
+                        self.decks[oth].pos = ((bar + phase) * spb_o).max(0.0);
                     }
                 }
             }
@@ -1657,7 +1792,7 @@ impl RtEngine {
             }
             Command::DeckEqSolo { deck, band } => {
                 let d = &mut self.decks[deck as usize % DECKS];
-                let b = band as i8;
+                let b = (band as usize % 4) as i8;
                 if d.eq_solo == b {
                     d.eq_solo = -1;
                     d.eq.low_g = if d.eq_cut[0] { 0.0 } else { d.eq_store[0] };
@@ -1745,7 +1880,7 @@ impl RtEngine {
                     if self.sampler_inst < 0 {
                         if let Some(bank) = self.pad_banks.get(self.sampler_bank) {
                             let samp = bank[pad as usize % 16].clone();
-                            let rate = 2f32.powi((self.sampler_oct - 3) as i32);
+                            let rate = 2f32.powi(i32::from(self.sampler_oct) - 3);
                             self.pad_voices[pad as usize % 16] = Some((samp, 0.0, rate));
                         }
                     } else {
@@ -1784,25 +1919,28 @@ impl RtEngine {
             }
             Command::SamplerOct(d) => {
                 let old = self.sampler_oct;
-                self.sampler_oct = (self.sampler_oct + d).clamp(1, 7);
-                let dn = (self.sampler_oct - old) * 12;
+                self.sampler_oct = self.sampler_oct.saturating_add(d).clamp(1, 7);
+                let dn = (i16::from(self.sampler_oct) - i16::from(old)) * 12;
                 if dn != 0 {
                     let bump = |voices: &mut [crate::engine::dsp::Voice]| {
                         for v in voices {
                             if v.env.active() {
-                                v.note = (v.note as i16 + dn as i16).clamp(0, 127) as u8;
+                                v.note = (i16::from(v.note) + dn).clamp(0, 127) as u8;
                             }
                         }
                     };
                     bump(&mut self.sampler_poly.voices);
                     bump(&mut self.tracks[self.selected_track].poly.voices);
-                    let rate = 2f32.powi((self.sampler_oct - 3) as i32);
+                    let rate = 2f32.powi(i32::from(self.sampler_oct) - 3);
                     for (_, _, r) in self.pad_voices.iter_mut().flatten() {
                         *r = rate;
                     }
                 }
             }
             Command::OpenFxTrack(t) => {
+                if (t as usize) >= TRACKS {
+                    return;
+                }
                 self.fx_view = if self.fx_view == t as i16 {
                     -1
                 } else {
@@ -1810,6 +1948,9 @@ impl RtEngine {
                 };
             }
             Command::OpenFxScene(s) => {
+                if (s as usize) >= SCENES {
+                    return;
+                }
                 let id = 100 + s as i16;
                 self.fx_view = if self.fx_view == id { -1 } else { id };
             }
@@ -1827,12 +1968,18 @@ impl RtEngine {
                 }
             }
             Command::FxMix { slot, value } => {
+                if !value.is_finite() {
+                    return;
+                }
                 let c = self.active_chain();
                 if let Some(s) = c.slots.get_mut(slot) {
                     s.mix = value.clamp(0.0, 1.0);
                 }
             }
             Command::FxParam { slot, p, value } => {
+                if !value.is_finite() {
+                    return;
+                }
                 let c = self.active_chain();
                 if let Some(s) = c.slots.get_mut(slot) {
                     s.p[p as usize % 4] = value.clamp(0.0, 1.0);
@@ -1842,10 +1989,8 @@ impl RtEngine {
     }
 
     fn active_chain(&mut self) -> &mut fx::FxChain {
-        if self.fx_view >= 100 {
-            &mut self.scene_fx
-        } else if self.fx_view >= 0 {
-            &mut self.tracks[self.fx_view as usize % TRACKS].fx
+        if self.fx_view >= 0 && self.fx_view < TRACKS as i16 {
+            &mut self.tracks[self.fx_view as usize].fx
         } else {
             &mut self.scene_fx
         }
@@ -1876,9 +2021,15 @@ impl RtEngine {
                 playing_scene: t.playing.map(|p| p.scene as i8).unwrap_or(-1),
                 clip_progress: t
                     .playing
-                    .map(|p| {
-                        let len = (t.clips[p.scene as usize].bars.max(0.25) * 4.0) as f64;
-                        ((self.beat - p.start_beat).rem_euclid(len) / len) as f32
+                    .and_then(|p| {
+                        let clip = t.clips.get(p.scene as usize)?;
+                        let bars = if clip.bars.is_finite() {
+                            clip.bars.clamp(0.25, 256.0)
+                        } else {
+                            1.0
+                        };
+                        let len = (bars * 4.0) as f64;
+                        Some(((self.beat - p.start_beat).rem_euclid(len) / len) as f32)
                     })
                     .unwrap_or(0.0),
                 clip_looping: t.playing.map(|p| p.looping).unwrap_or(false),
@@ -1938,7 +2089,7 @@ impl RtEngine {
                 pitch_range: d.pitch_range,
             })
             .collect();
-        let bar = (self.beat / 4.0).floor() as u32 + 1;
+        let bar = ((self.beat / 4.0).floor().max(0.0) as u32).saturating_add(1);
         let midi = std::mem::take(&mut guard.midi);
         *guard = Snapshot {
             playing: self.playing,
@@ -2014,7 +2165,7 @@ impl RtEngine {
 }
 
 fn crossed(prev: f64, now: f64, t: f64, len: f64) -> bool {
-    if len <= 0.0 {
+    if !prev.is_finite() || !now.is_finite() || !t.is_finite() || !len.is_finite() || len <= 0.0 {
         return false;
     }
     let t = t.rem_euclid(len);
@@ -2027,24 +2178,23 @@ fn crossed(prev: f64, now: f64, t: f64, len: f64) -> bool {
 }
 
 fn sampler_pitch(inst: i8, oct: i8, pad: u8) -> u8 {
+    let _ = inst;
     let pad = pad.min(15);
     let col = (pad % 8) as usize;
     let sharp = pad >= 8;
     let bottom = [0, 2, 3, 5, 7, 8, 10, 12];
     let has_sharp = [true, false, true, true, false, true, true, false];
-    let base = 21 + oct as i32 * 12;
+    let base = 21 + i32::from(oct) * 12;
     let mut n = base + bottom[col];
     if sharp && has_sharp[col] {
         n += 1;
     }
-    if inst >= 0 {
-        n = n.clamp(0, 127);
-    }
-    n as u8
+    n.clamp(0, 127) as u8
 }
 
 fn eq_gain(v: f32) -> f32 {
     // 0 = kill, 0.5 = unity, 1 = +12dB-ish
+    let v = finite_or(v, 0.5).clamp(0.0, 1.0);
     if v <= 0.5 {
         (v * 2.0).powf(1.4)
     } else {
@@ -2781,5 +2931,150 @@ mod tests {
             (rt.lock().bpm - 115.0).abs() < 0.01,
             "expected queued SetBpm(110) before NudgeBpm(+5)"
         );
+    }
+
+    #[test]
+    fn engine_ignores_non_finite_parameters_and_bad_sample_rates() {
+        let (_tx, rx) = crossbeam_channel::bounded(8);
+        let mut rt = RtEngine::new(0.0, rx, Arc::new(Mutex::new(Snapshot::default())));
+        assert_eq!(rt.sr, 48_000.0);
+        rt.set_sample_rate(0);
+        assert_eq!(rt.sr, 48_000.0);
+        rt.set_sample_rate(1_000_000);
+        assert_eq!(rt.sr, 384_000.0);
+        rt.set_sample_rate(48_000);
+
+        let orig_bpm = rt.bpm;
+        let orig_master = rt.master;
+        let orig_xfader = rt.xfader;
+        for cmd in [
+            Command::SetBpm(f32::NAN),
+            Command::SetBpm(f32::INFINITY),
+            Command::NudgeBpm(f32::NAN),
+            Command::Xfader(f32::NAN),
+            Command::Master(f32::INFINITY),
+            Command::CueMix(f32::NAN),
+            Command::Quant(f32::NAN),
+            Command::DeckPitch {
+                deck: 0,
+                value: f32::NAN,
+            },
+            Command::DeckGain {
+                deck: 0,
+                value: f32::NAN,
+            },
+            Command::DeckEq {
+                deck: 0,
+                band: 0,
+                value: f32::NAN,
+            },
+            Command::DeckEq {
+                deck: 0,
+                band: 3,
+                value: 0.2,
+            },
+            Command::DeckEq {
+                deck: 0,
+                band: 200,
+                value: 0.2,
+            },
+            Command::DeckFilter {
+                deck: 0,
+                value: f32::NAN,
+            },
+            Command::DeckJog {
+                deck: 0,
+                delta: f32::NAN,
+            },
+            Command::DeckSeek {
+                deck: 0,
+                frac: f32::NAN,
+            },
+            Command::DeckLoop {
+                deck: 0,
+                beats: f32::NAN,
+            },
+            Command::DeckLoop {
+                deck: 0,
+                beats: -4.0,
+            },
+            Command::TrackGain {
+                track: 0,
+                value: f32::NAN,
+            },
+            Command::TrackPan {
+                track: 0,
+                value: f32::NAN,
+            },
+            Command::FxWet {
+                slot: 0,
+                value: f32::NAN,
+            },
+        ] {
+            rt.apply(cmd);
+        }
+        assert_eq!(rt.bpm, orig_bpm);
+        assert_eq!(rt.master, orig_master);
+        assert_eq!(rt.xfader, orig_xfader);
+        assert!(eq_gain(-1.0).is_finite());
+        assert!(eq_gain(f32::NAN).is_finite());
+
+        rt.apply(Command::LaunchScene { scene: 0 });
+        rt.apply(Command::DeckPlay { deck: 0 });
+        let mut buf = vec![0.0f32; 512];
+        rt.process(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite()));
+    }
+
+    #[test]
+    fn engine_tap_octave_bounds_and_interleaved_channel_edge_cases() {
+        let mut rt = engine();
+
+        // Out-of-order Tap instants must not panic and valid monotonic taps update BPM
+        let t1 = Instant::now();
+        let t0 = t1.checked_sub(Duration::from_millis(500)).unwrap_or(t1);
+        let t2 = t1 + Duration::from_millis(500);
+        rt.apply(Command::Tap(t1));
+        rt.apply(Command::Tap(t0));
+        rt.apply(Command::Tap(t2));
+        assert!(rt.bpm.is_finite() && (40.0..=240.0).contains(&rt.bpm));
+
+        // Extreme SamplerOct deltas must saturate without i8 overflow; sampler_pitch stays 0..=127
+        rt.apply(Command::SamplerOct(i8::MAX));
+        assert_eq!(rt.sampler_oct, 7);
+        rt.apply(Command::SamplerOct(i8::MIN));
+        assert_eq!(rt.sampler_oct, 1);
+        assert!(sampler_pitch(-1, 127, 255) <= 127);
+        assert!(sampler_pitch(-1, -128, 0) <= 127);
+
+        // Out-of-range OpenFxTrack / OpenFxScene and DeckEqSolo / DeckLoopDouble safety
+        rt.apply(Command::OpenFxTrack(100));
+        assert_eq!(rt.fx_view, -1);
+        rt.apply(Command::OpenFxScene(100));
+        assert_eq!(rt.fx_view, -1);
+        rt.apply(Command::DeckEqSolo { deck: 0, band: 255 });
+        assert!((0..4).contains(&rt.decks[0].eq_solo));
+        rt.apply(Command::DeckLoop {
+            deck: 0,
+            beats: 4.0,
+        });
+        for _ in 0..80 {
+            rt.apply(Command::DeckLoopDouble { deck: 0 });
+        }
+        assert!(rt.decks[0].loop_len.is_finite());
+
+        // process_interleaved across ch=0, ch=1 (mono), ch=4 (surround zeroes channels 2..4), and empty slice
+        let mut empty = [];
+        rt.process_interleaved(&mut empty, 0);
+        let mut mono = vec![0.0f32; 64];
+        rt.process_interleaved(&mut mono, 1);
+        assert!(mono.iter().all(|s| s.is_finite()));
+        let mut quad = vec![1.0f32; 64];
+        rt.process_interleaved(&mut quad, 4);
+        assert!(quad.iter().all(|s| s.is_finite()));
+        for frame in quad.as_chunks::<4>().0 {
+            assert_eq!(frame[2], 0.0);
+            assert_eq!(frame[3], 0.0);
+        }
     }
 }

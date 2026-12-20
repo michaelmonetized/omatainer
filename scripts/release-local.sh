@@ -253,6 +253,7 @@ for r in releases:
   local t
   for t in "${STAGING_TEMPS[@]:-}"; do
     [[ -n "$t" && "$t" != "/" ]] || continue
+    chmod -R u+rwx -- "$t" 2>/dev/null || true
     rm -rf -- "$t" 2>/dev/null || true
   done
 
@@ -269,6 +270,7 @@ for r in releases:
 
 on_signal() {
   local code="$1"
+  trap - INT TERM HUP
   exit "$code"
 }
 
@@ -662,6 +664,8 @@ validate_paths_and_env() {
   mkdir -p -- "$RUN_TMP/host-tmp"
   umask "$old_umask"
   export TMPDIR="$RUN_TMP/host-tmp"
+  export TMP="$TMPDIR"
+  export TEMP="$TMPDIR"
 
   LOG_FILE="$CACHE_DIR/logs/release-${TAG}-$(date -u +%Y%m%dT%H%M%SZ).log"
   [[ ! -L "$LOG_FILE" ]] || die "refusing symlinked log file: $LOG_FILE"
@@ -903,7 +907,18 @@ preflight_publish() {
   fi
 
   info "scanning main history with gitleaks"
-  run_unlocked gitleaks git --no-banner --redact --log-opts="HEAD" "$ROOT" >/dev/null \
+  local gl_override
+  for gl_override in "$ROOT/.gitleaks.toml" "$ROOT/.gitleaksignore"; do
+    if [[ -e "$gl_override" || -L "$gl_override" ]]; then
+      die "refusing unexpected gitleaks override file in repository root: $gl_override"
+    fi
+  done
+  local empty_ignore="$RUN_TMP/empty.gitleaksignore"
+  : > "$empty_ignore"
+  chmod 0600 "$empty_ignore"
+  run_unlocked env -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
+    gitleaks git --no-banner --no-color --redact --ignore-gitleaks-allow \
+    --gitleaks-ignore-path "$empty_ignore" --log-opts="HEAD" "$ROOT" >/dev/null \
     || die "gitleaks found potential secrets in main history; resolve before --publish"
 
   run_unlocked gh auth status >/dev/null 2>&1 \
@@ -999,15 +1014,41 @@ run_local_checks() {
   log_line "CHECK: cargo_clippy=${CLIPPY_STATUS}"
 
   info "running cargo test --locked (jobs=${JOBS})"
-  # Keep TMPDIR short (/tmp) during cargo test so Unix-domain socket test paths stay under Linux's 108-byte SUN_LEN.
+  # Compile tests on disk-backed TMPDIR, then execute with a short private 0700
+  # /tmp dir so Unix-domain socket test paths stay under Linux's 108-byte SUN_LEN.
   local test_log="$RUN_TMP/cargo-test.log"
-  TMPDIR="/tmp" \
+  local test_threads="${RUST_TEST_THREADS:-2}"
+  if [[ ! "$test_threads" =~ ^[1-9][0-9]*$ ]]; then
+    test_threads=2
+  fi
+  TMPDIR="$RUN_TMP/host-tmp" \
+    TMP="$RUN_TMP/host-tmp" \
+    TEMP="$RUN_TMP/host-tmp" \
     PATH="$host_path" \
     CARGO_INCREMENTAL=0 \
     CARGO_BUILD_JOBS="$JOBS" \
     CARGO_PROFILE_DEV_DEBUG=line-tables-only \
     CARGO_PROFILE_TEST_DEBUG=line-tables-only \
-    run_low_prio "$TOOLCHAIN_REAL/bin/cargo" test --manifest-path "$ROOT/Cargo.toml" --locked >"$test_log" 2>&1 || {
+    run_low_prio "$TOOLCHAIN_REAL/bin/cargo" test --manifest-path "$ROOT/Cargo.toml" --locked --no-run >"$test_log" 2>&1 || {
+      cat -- "$test_log" >&2
+      die "cargo test --locked --no-run failed"
+    }
+  local test_tmp=""
+  local old_test_umask
+  old_test_umask="$(umask)"
+  umask 077
+  test_tmp="$(mktemp -d /tmp/omatainer-t.XXXXXX)"
+  umask "$old_test_umask"
+  register_staging_temp "$test_tmp"
+  TMPDIR="$test_tmp" \
+    TMP="$test_tmp" \
+    TEMP="$test_tmp" \
+    PATH="$host_path" \
+    CARGO_INCREMENTAL=0 \
+    CARGO_BUILD_JOBS="$JOBS" \
+    CARGO_PROFILE_DEV_DEBUG=line-tables-only \
+    CARGO_PROFILE_TEST_DEBUG=line-tables-only \
+    run_low_prio "$TOOLCHAIN_REAL/bin/cargo" test --manifest-path "$ROOT/Cargo.toml" --locked -- --test-threads="$test_threads" >>"$test_log" 2>&1 || {
       cat -- "$test_log" >&2
       die "cargo test --locked failed"
     }
@@ -1355,7 +1396,7 @@ package_and_render_release() {
   local tar_root="${TARBALL_NAME%.tar.gz}"
   local tar_list=""
   tar_list="$(LC_ALL=C tar -tzf "$tarball_path")"
-  if grep -Eq '(^|/)\.git(/|$)|(^|/)drafts(/|$)|(^|/)target(/|$)|(^|/)docs(/|$)|test-install\.sh|release-local\.sh' <<< "$tar_list"; then
+  if grep -Eq '(^|/)\.git(/|$)|(^|/)drafts(/|$)|(^|/)target(/|$)|(^|/)docs(/|$)|test-install\.sh|release-local\.sh|ci-local\.sh|test-ci-local\.sh|test-release-scripts\.py' <<< "$tar_list"; then
     die "release tarball contains disallowed dev/doc/test files"
   fi
   local req

@@ -107,10 +107,16 @@ def extract_md_links(md_text: str) -> list[str]:
 
 
 def read_cargo_version(cargo_toml: Path) -> str:
+    if cargo_toml.is_symlink() or not cargo_toml.is_file():
+        raise ValueError("Cargo.toml missing or symlinked")
     text = cargo_toml.read_text(encoding="utf-8")
     if tomllib is not None:
         data = tomllib.loads(text)
-        return str(data["package"]["version"])
+        pkg = data.get("package") if isinstance(data, dict) else None
+        ver = pkg.get("version") if isinstance(pkg, dict) else None
+        if not isinstance(ver, str) or not ver.strip():
+            raise ValueError("Cargo.toml missing string package.version")
+        return ver
     m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', text)
     if not m:
         raise ValueError("could not parse version from Cargo.toml")
@@ -118,7 +124,26 @@ def read_cargo_version(cargo_toml: Path) -> str:
 
 
 def read_lock_version(cargo_lock: Path, pkg_name: str = "omatainer") -> str:
+    if cargo_lock.is_symlink() or not cargo_lock.is_file():
+        raise ValueError("Cargo.lock missing or symlinked")
     text = cargo_lock.read_text(encoding="utf-8")
+    if tomllib is not None:
+        data = tomllib.loads(text)
+        pkgs = data.get("package") if isinstance(data, dict) else None
+        if isinstance(pkgs, list):
+            matches = [
+                str(p["version"])
+                for p in pkgs
+                if isinstance(p, dict)
+                and p.get("name") == pkg_name
+                and isinstance(p.get("version"), str)
+                and p["version"].strip()
+            ]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise ValueError(f"multiple {pkg_name} entries found in Cargo.lock")
+            raise ValueError(f"could not find {pkg_name} version in Cargo.lock")
     m = re.search(
         rf'\[\[package\]\]\s*\nname\s*=\s*"{re.escape(pkg_name)}"\s*\nversion\s*=\s*"([^"]+)"',
         text,
@@ -129,27 +154,53 @@ def read_lock_version(cargo_lock: Path, pkg_name: str = "omatainer") -> str:
 
 
 def check_versions(root: Path, expected_tag: str | None, errors: list[str]) -> str:
-    cargo_ver = read_cargo_version(root / "Cargo.toml")
-    lock_ver = read_lock_version(root / "Cargo.lock")
-    manifest = json.loads((root / "plugin/manifest.json").read_text(encoding="utf-8"))
-    plugin_ver = str(manifest.get("version", ""))
+    try:
+        cargo_ver = read_cargo_version(root / "Cargo.toml")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        errors.append(f"Cargo.toml invalid: {exc}")
+        return "unknown"
 
-    if lock_ver != cargo_ver:
-        errors.append(f"Cargo.lock version ({lock_ver}) != Cargo.toml ({cargo_ver})")
-    if plugin_ver != cargo_ver:
-        errors.append(f"plugin/manifest.json version ({plugin_ver}) != Cargo.toml ({cargo_ver})")
+    try:
+        lock_ver = read_lock_version(root / "Cargo.lock")
+        if lock_ver != cargo_ver:
+            errors.append(f"Cargo.lock version ({lock_ver}) != Cargo.toml ({cargo_ver})")
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        errors.append(f"Cargo.lock invalid: {exc}")
 
-    changelog_text = (root / "CHANGELOG.md").read_text(encoding="utf-8")
-    top_heading = re.search(r"(?m)^## \[([^\]]+)\]", changelog_text)
-    if not top_heading:
-        errors.append("CHANGELOG.md missing any '## [X.Y.Z]' release heading")
-    elif top_heading.group(1) != cargo_ver:
-        errors.append(
-            f"CHANGELOG.md top heading ({top_heading.group(1)}) != Cargo.toml ({cargo_ver})"
-        )
+    manifest_path = root / "plugin/manifest.json"
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        errors.append("plugin/manifest.json missing or symlinked")
+    else:
+        try:
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(manifest, dict):
+                errors.append("plugin/manifest.json root must be a JSON object")
+            else:
+                plugin_ver = str(manifest.get("version", ""))
+                if plugin_ver != cargo_ver:
+                    errors.append(f"plugin/manifest.json version ({plugin_ver}) != Cargo.toml ({cargo_ver})")
+        except (OSError, ValueError, TypeError) as exc:
+            errors.append(f"plugin/manifest.json invalid JSON: {exc}")
 
-    if f"[{cargo_ver}]: https://github.com/michaelmonetized/omatainer/" not in changelog_text:
-        errors.append(f"CHANGELOG.md missing bottom reference link for [{cargo_ver}]")
+    changelog_path = root / "CHANGELOG.md"
+    if changelog_path.is_symlink() or not changelog_path.is_file():
+        errors.append("CHANGELOG.md missing or symlinked")
+    else:
+        try:
+            changelog_text = changelog_path.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"CHANGELOG.md unreadable: {exc}")
+        else:
+            top_heading = re.search(r"(?m)^## \[([^\]]+)\]", changelog_text)
+            if not top_heading:
+                errors.append("CHANGELOG.md missing any '## [X.Y.Z]' release heading")
+            elif top_heading.group(1) != cargo_ver:
+                errors.append(
+                    f"CHANGELOG.md top heading ({top_heading.group(1)}) != Cargo.toml ({cargo_ver})"
+                )
+
+            if f"[{cargo_ver}]: https://github.com/michaelmonetized/omatainer/" not in changelog_text:
+                errors.append(f"CHANGELOG.md missing bottom reference link for [{cargo_ver}]")
 
     if expected_tag and expected_tag != f"v{cargo_ver}":
         errors.append(f"expected tag ({expected_tag}) != v{cargo_ver}")
@@ -158,12 +209,23 @@ def check_versions(root: Path, expected_tag: str | None, errors: list[str]) -> s
 
 
 def check_plugin_manifest(root: Path, errors: list[str]) -> None:
-    plugin_root = (root / "plugin").resolve()
-    manifest_path = root / "plugin/manifest.json"
+    plugin_dir = root / "plugin"
+    if plugin_dir.is_symlink() or not plugin_dir.is_dir():
+        errors.append("plugin/ directory missing or symlinked")
+        return
+    plugin_root = plugin_dir.resolve()
+    manifest_path = plugin_dir / "manifest.json"
     if manifest_path.is_symlink() or not manifest_path.is_file():
         errors.append("plugin/manifest.json missing or symlinked")
         return
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        errors.append(f"plugin/manifest.json invalid JSON: {exc}")
+        return
+    if not isinstance(manifest, dict):
+        errors.append("plugin/manifest.json root must be a JSON object")
+        return
     for key in ("schemaVersion", "id", "name", "version", "entryPoints"):
         if key not in manifest:
             errors.append(f"plugin/manifest.json missing required key: {key}")
@@ -175,7 +237,7 @@ def check_plugin_manifest(root: Path, errors: list[str]) -> None:
             if not isinstance(filename, str) or not filename or Path(filename).is_absolute():
                 errors.append(f"plugin/manifest.json entryPoint '{role}' has invalid filename: {filename!r}")
                 continue
-            target = root / "plugin" / filename
+            target = plugin_dir / filename
             if target.is_symlink() or not target.is_file():
                 errors.append(
                     f"plugin/manifest.json entryPoint '{role}' missing or symlinked: {target}"
@@ -200,20 +262,27 @@ def strip_fenced_blocks(md_text: str) -> str:
 
 
 def check_markdown_docs(root: Path, errors: list[str]) -> None:
-    docs = [root / "README.md", root / "CHANGELOG.md"]
-    releasing_doc = root / "docs/RELEASING.md"
-    if releasing_doc.is_symlink() or not releasing_doc.is_file():
-        errors.append("docs/RELEASING.md does not exist (or is a symlink)")
-    else:
-        docs.append(releasing_doc)
+    docs: list[Path] = []
+    for req_rel in ("README.md", "CHANGELOG.md", "docs/RELEASING.md"):
+        doc_path = root / req_rel
+        if doc_path.is_symlink() or not doc_path.is_file():
+            errors.append(f"{req_rel} does not exist (or is a symlink)")
+        else:
+            docs.append(doc_path)
 
-    for extra in (
-        root / "drafts/pr-consolidation-plan.md",
-        root / "drafts/README.md",
-        root / "drafts/triage-issues-and-prs.md",
-    ):
-        if extra.is_file():
-            docs.append(extra)
+    drafts_dir = root / "drafts"
+    if drafts_dir.is_symlink():
+        errors.append("drafts/ must not be a symlink")
+    elif drafts_dir.is_dir():
+        for entry in sorted(drafts_dir.glob("*.md")):
+            if entry.is_symlink():
+                errors.append(f"drafts/{entry.name} must not be a symlink")
+            elif entry.is_file() and entry.name in (
+                "pr-consolidation-plan.md",
+                "README.md",
+                "triage-issues-and-prs.md",
+            ):
+                docs.append(entry)
 
     slug_cache: dict[Path, set[str]] = {}
     for doc in docs:
@@ -253,7 +322,13 @@ def check_markdown_docs(root: Path, errors: list[str]) -> None:
                     errors.append(f"{rel_doc}: broken internal anchor '#{anchor}'")
                 continue
             path_part, _, anchor = link.partition("#")
+            if Path(path_part).is_absolute():
+                errors.append(f"{rel_doc}: relative link escapes repository root '{link}'")
+                continue
             target = (doc.parent / path_part).resolve()
+            if not target.is_relative_to(root):
+                errors.append(f"{rel_doc}: relative link escapes repository root '{link}'")
+                continue
             if not target.exists():
                 errors.append(f"{rel_doc}: broken relative link '{link}'")
                 continue
@@ -263,22 +338,24 @@ def check_markdown_docs(root: Path, errors: list[str]) -> None:
                 if anchor not in slug_cache[target]:
                     errors.append(f"{rel_doc}: broken cross-file anchor '{link}'")
 
-    readme_text = (root / "README.md").read_text(encoding="utf-8")
-    for token in REQUIRED_README_TOKENS:
-        if token not in readme_text:
-            errors.append(f"README.md missing src/ui.rs test-asserted token: {token!r}")
+    readme_path = root / "README.md"
+    if readme_path.is_file() and not readme_path.is_symlink():
+        readme_text = readme_path.read_text(encoding="utf-8")
+        for token in REQUIRED_README_TOKENS:
+            if token not in readme_text:
+                errors.append(f"README.md missing src/ui.rs test-asserted token: {token!r}")
 
-    expected_install_url = (
-        "https://github.com/michaelmonetized/omatainer/releases/latest/download/install.sh"
-    )
-    if expected_install_url not in readme_text:
-        errors.append(f"README.md missing canonical release installer URL: {expected_install_url}")
+        expected_install_url = (
+            "https://github.com/michaelmonetized/omatainer/releases/latest/download/install.sh"
+        )
+        if expected_install_url not in readme_text:
+            errors.append(f"README.md missing canonical release installer URL: {expected_install_url}")
 
 
 def check_workflow(root: Path, errors: list[str]) -> None:
     wf_path = root / ".github/workflows/release.yml"
-    if not wf_path.is_file():
-        errors.append(".github/workflows/release.yml does not exist")
+    if wf_path.is_symlink() or not wf_path.is_file():
+        errors.append(".github/workflows/release.yml does not exist (or is a symlink)")
         return
     raw = wf_path.read_text(encoding="utf-8")
 
@@ -332,7 +409,11 @@ def check_workflow(root: Path, errors: list[str]) -> None:
             errors.append(f"release.yml container_image not pinned by @sha256: {img}")
 
     if yaml is not None:
-        doc = yaml.safe_load(raw)
+        try:
+            doc = yaml.safe_load(raw)
+        except Exception as exc:
+            errors.append(f"release.yml failed YAML parse: {exc}")
+            return
         if not isinstance(doc, dict):
             errors.append("release.yml did not parse as a YAML mapping")
             return
@@ -341,22 +422,33 @@ def check_workflow(root: Path, errors: list[str]) -> None:
             errors.append("release.yml must define both push and workflow_dispatch triggers")
         if doc.get("permissions") != {}:
             errors.append("release.yml top-level permissions must be {}")
-        jobs = doc.get("jobs", {})
+        jobs = doc.get("jobs")
+        if not isinstance(jobs, dict):
+            errors.append("release.yml jobs must be a YAML mapping")
+            return
         for req_job in ("resolve", "test", "build", "publish-release"):
             if req_job not in jobs:
                 errors.append(f"release.yml missing required job: {req_job}")
-        pub = jobs.get("publish-release", {})
+        pub = jobs.get("publish-release")
+        if not isinstance(pub, dict):
+            errors.append("publish-release job must be a YAML mapping")
+            return
         if "is_dry_run == 'false'" not in str(pub.get("if", "")):
             errors.append("publish-release must be gated by is_dry_run == 'false'")
         if pub.get("permissions") != {"contents": "write"}:
             errors.append("publish-release must declare permissions: {contents: write}")
-        for step in pub.get("steps", []):
-            uses_str = str(step.get("uses", ""))
-            if uses_str.startswith("actions/checkout"):
-                errors.append("publish-release must not run actions/checkout")
-            if uses_str.startswith("actions/download-artifact"):
-                if step.get("with", {}).get("digest-mismatch") != "error":
-                    errors.append("publish-release download-artifact must set digest-mismatch: error")
+        steps = pub.get("steps")
+        if isinstance(steps, list):
+            for step in steps:
+                if not isinstance(step, dict):
+                    continue
+                uses_str = str(step.get("uses", ""))
+                if uses_str.startswith("actions/checkout"):
+                    errors.append("publish-release must not run actions/checkout")
+                if uses_str.startswith("actions/download-artifact"):
+                    with_cfg = step.get("with")
+                    if not isinstance(with_cfg, dict) or with_cfg.get("digest-mismatch") != "error":
+                        errors.append("publish-release download-artifact must set digest-mismatch: error")
     else:
         # Structural fallback checks if PyYAML is not installed.
         for marker in (
@@ -421,7 +513,7 @@ def check_local_release_script(root: Path, errors: list[str]) -> None:
         return
 
     wf_path = root / ".github/workflows/release.yml"
-    if wf_path.is_file():
+    if not wf_path.is_symlink() and wf_path.is_file():
         wf_raw = wf_path.read_text(encoding="utf-8")
         matrix_match = re.search(r"MATRIX_JSON='([^']+)'", wf_raw)
         if matrix_match:
@@ -530,7 +622,14 @@ def main() -> int:
         print(f"PASS: text hygiene checks passed ({len(args.check_text)} file(s))")
         return 0
 
-    root = Path(args.root).resolve()
+    if not args.root:
+        sys.stderr.write("FAIL: --root must not be empty\n")
+        return 1
+    root_arg = Path(args.root)
+    if root_arg.is_symlink() or not root_arg.is_dir():
+        sys.stderr.write(f"FAIL: --root must be an existing non-symlink directory: {args.root}\n")
+        return 1
+    root = root_arg.resolve()
 
     version = check_versions(root, args.expected_tag, errors)
     check_plugin_manifest(root, errors)
