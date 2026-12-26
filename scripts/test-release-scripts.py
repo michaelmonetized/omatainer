@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 import stat
@@ -31,11 +34,18 @@ PINNED_ACTION = "actions/checkout@" + ("a" * 40)
 PINNED_DL_ACTION = "actions/download-artifact@" + ("b" * 40)
 
 
+_MOD_CACHE: dict[str, object] = {}
+
+
 def load_module(name: str, path: Path):
+    cached = _MOD_CACHE.get(name)
+    if cached is not None:
+        return cached
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
+    _MOD_CACHE[name] = mod
     return mod
 
 
@@ -46,6 +56,19 @@ def run_py(script: Path, *args: str, cwd: Path | None = None) -> subprocess.Comp
         capture_output=True,
         text=True,
     )
+
+
+def call_main(name: str, script: Path, *args: str, pass_argv0: bool = False) -> subprocess.CompletedProcess[str]:
+    mod = load_module(name, script)
+    out = io.StringIO()
+    err = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            argv = [str(script), *args] if pass_argv0 else list(args)
+            rc = mod.main(argv)
+        except SystemExit as exc:
+            rc = exc.code if isinstance(exc.code, int) else 1
+    return subprocess.CompletedProcess([str(script), *args], int(rc or 0), out.getvalue(), err.getvalue())
 
 
 def build_valid_repo_fixture(repo: Path, version: str = "0.2.0") -> None:
@@ -211,18 +234,20 @@ class TestCheckReleaseIntegrity(unittest.TestCase):
             build_valid_repo_fixture(repo, "0.2.0")
 
             # Empty --root and symlinked --root fail cleanly with no traceback
-            empty_res = run_py(CHECK_INTEGRITY, "--root", "")
+            empty_res = call_main("check_release_integrity", CHECK_INTEGRITY, "--root", "")
             self.assertEqual(empty_res.returncode, 1)
             self.assertNotIn("Traceback", empty_res.stderr)
 
             link_root = base / "repo-link"
             link_root.symlink_to(repo)
-            link_res = run_py(CHECK_INTEGRITY, "--root", str(link_root))
+            link_res = call_main("check_release_integrity", CHECK_INTEGRITY, "--root", str(link_root))
             self.assertEqual(link_res.returncode, 1)
             self.assertNotIn("Traceback", link_res.stderr)
 
             # Wrong expected tag
-            tag_res = run_py(CHECK_INTEGRITY, "--root", str(repo), "--expected-tag", "v0.3.0")
+            tag_res = call_main(
+                "check_release_integrity", CHECK_INTEGRITY, "--root", str(repo), "--expected-tag", "v0.3.0"
+            )
             self.assertEqual(tag_res.returncode, 1)
             self.assertIn("expected tag", tag_res.stderr)
 
@@ -231,14 +256,14 @@ class TestCheckReleaseIntegrity(unittest.TestCase):
                 'version = 4\n\n[[package]]\nversion = "0.1.9"\nname = "omatainer"\n',
                 encoding="utf-8",
             )
-            lock_res = run_py(CHECK_INTEGRITY, "--root", str(repo))
+            lock_res = call_main("check_release_integrity", CHECK_INTEGRITY, "--root", str(repo))
             self.assertEqual(lock_res.returncode, 1)
             self.assertIn("Cargo.lock version", lock_res.stderr)
             self.assertNotIn("Traceback", lock_res.stderr)
 
             # Missing Cargo.lock fails without traceback
             (repo / "Cargo.lock").unlink()
-            miss_res = run_py(CHECK_INTEGRITY, "--root", str(repo))
+            miss_res = call_main("check_release_integrity", CHECK_INTEGRITY, "--root", str(repo))
             self.assertEqual(miss_res.returncode, 1)
             self.assertIn("Cargo.lock invalid", miss_res.stderr)
             self.assertNotIn("Traceback", miss_res.stderr)
@@ -253,7 +278,7 @@ class TestCheckReleaseIntegrity(unittest.TestCase):
             readme = repo / "README.md"
             orig_readme = readme.read_text(encoding="utf-8")
             readme.write_text(orig_readme + "\nSee [out](../../nonexistent.md).\n", encoding="utf-8")
-            res = run_py(CHECK_INTEGRITY, "--root", str(repo))
+            res = call_main("check_release_integrity", CHECK_INTEGRITY, "--root", str(repo))
             self.assertEqual(res.returncode, 1)
             self.assertIn("escapes repository root", res.stderr)
             readme.write_text(orig_readme, encoding="utf-8")
@@ -262,7 +287,7 @@ class TestCheckReleaseIntegrity(unittest.TestCase):
             outside = base / "outside.md"
             outside.write_text("# Outside\n", encoding="utf-8")
             (repo / "drafts/README.md").symlink_to(outside)
-            sym_res = run_py(CHECK_INTEGRITY, "--root", str(repo))
+            sym_res = call_main("check_release_integrity", CHECK_INTEGRITY, "--root", str(repo))
             self.assertEqual(sym_res.returncode, 1)
             self.assertIn("must not be a symlink", sym_res.stderr)
             (repo / "drafts/README.md").unlink()
@@ -278,7 +303,7 @@ class TestCheckReleaseIntegrity(unittest.TestCase):
             ]:
                 txt = base / f"{label}.md"
                 txt.write_text(bad_text + "\n", encoding="utf-8")
-                chk = run_py(CHECK_INTEGRITY, "--check-text", str(txt))
+                chk = call_main("check_release_integrity", CHECK_INTEGRITY, "--check-text", str(txt))
                 self.assertEqual(chk.returncode, 1, f"{label} should fail hygiene")
 
 
@@ -392,11 +417,11 @@ class TestPatchOmarchyConfigs(unittest.TestCase):
             self.assertEqual(dry.returncode, 0, dry.stderr)
             self.assertEqual(hypr.read_text(encoding="utf-8"), before)
 
-            p1 = run_py(PATCH_CONFIGS, "hyprland", str(hypr))
+            p1 = call_main("patch_omarchy_configs", PATCH_CONFIGS, "hyprland", str(hypr), pass_argv0=True)
             self.assertEqual(p1.returncode, 0, p1.stderr)
             after1 = hypr.read_text(encoding="utf-8")
             self.assertIn('require("hypr.apps.synchro")\nrequire("hypr.apps.omatainer")\n', after1)
-            p2 = run_py(PATCH_CONFIGS, "hyprland", str(hypr))
+            p2 = call_main("patch_omarchy_configs", PATCH_CONFIGS, "hyprland", str(hypr), pass_argv0=True)
             self.assertEqual(p2.returncode, 0, p2.stderr)
             self.assertEqual(hypr.read_text(encoding="utf-8"), after1)
 
@@ -406,14 +431,14 @@ class TestPatchOmarchyConfigs(unittest.TestCase):
             real_bind.chmod(0o640)
             link_bind = base / "bindings.lua"
             link_bind.symlink_to(real_bind)
-            b1 = run_py(PATCH_CONFIGS, "bindings", str(link_bind))
+            b1 = call_main("patch_omarchy_configs", PATCH_CONFIGS, "bindings", str(link_bind), pass_argv0=True)
             self.assertEqual(b1.returncode, 0, b1.stderr)
             self.assertTrue(link_bind.is_symlink())
             self.assertEqual(stat.S_IMODE(real_bind.stat().st_mode), 0o640)
             b_text = real_bind.read_text(encoding="utf-8")
             self.assertIn("org.omarchy.omatainer", b_text)
             self.assertIn("omatainer ctl togglePlay", b_text)
-            b2 = run_py(PATCH_CONFIGS, "bindings", str(link_bind))
+            b2 = call_main("patch_omarchy_configs", PATCH_CONFIGS, "bindings", str(link_bind), pass_argv0=True)
             self.assertEqual(b2.returncode, 0, b2.stderr)
             self.assertEqual(real_bind.read_text(encoding="utf-8"), b_text)
 
@@ -429,13 +454,13 @@ class TestPatchOmarchyConfigs(unittest.TestCase):
                 + "\n",
                 encoding="utf-8",
             )
-            s1 = run_py(PATCH_CONFIGS, "shell", str(shell_cfg))
+            s1 = call_main("patch_omarchy_configs", PATCH_CONFIGS, "shell", str(shell_cfg), pass_argv0=True)
             self.assertEqual(s1.returncode, 0, s1.stderr)
             s_data = json.loads(shell_cfg.read_text(encoding="utf-8"))
             ids = [item["id"] for item in s_data["bar"]["layout"]["right"]]
             self.assertEqual(ids, ["omarchy.audio", "omatainer", "clock"])
             s_raw = shell_cfg.read_text(encoding="utf-8")
-            s2 = run_py(PATCH_CONFIGS, "shell", str(shell_cfg))
+            s2 = call_main("patch_omarchy_configs", PATCH_CONFIGS, "shell", str(shell_cfg), pass_argv0=True)
             self.assertEqual(s2.returncode, 0, s2.stderr)
             self.assertEqual(shell_cfg.read_text(encoding="utf-8"), s_raw)
 
@@ -445,19 +470,19 @@ class TestPatchOmarchyConfigs(unittest.TestCase):
                 "{\n  // comment\n  /* block */\n  \"apps.term\": {\"label\": \"Term\",},\n}\n",
                 encoding="utf-8",
             )
-            m1 = run_py(PATCH_CONFIGS, "menu", str(menu))
+            m1 = call_main("patch_omarchy_configs", PATCH_CONFIGS, "menu", str(menu), pass_argv0=True)
             self.assertEqual(m1.returncode, 0, m1.stderr)
             mod = load_module("patch_omarchy_configs", PATCH_CONFIGS)
             parsed = mod.parse_jsonc(menu.read_text(encoding="utf-8"))
             self.assertIn("apps.omatainer", parsed)
             m_raw = menu.read_text(encoding="utf-8")
-            m2 = run_py(PATCH_CONFIGS, "menu", str(menu))
+            m2 = call_main("patch_omarchy_configs", PATCH_CONFIGS, "menu", str(menu), pass_argv0=True)
             self.assertEqual(m2.returncode, 0, m2.stderr)
             self.assertEqual(menu.read_text(encoding="utf-8"), m_raw)
 
             empty_menu = base / "empty-menu.jsonc"
             empty_menu.write_text("{}\n", encoding="utf-8")
-            em1 = run_py(PATCH_CONFIGS, "menu", str(empty_menu))
+            em1 = call_main("patch_omarchy_configs", PATCH_CONFIGS, "menu", str(empty_menu), pass_argv0=True)
             self.assertEqual(em1.returncode, 0, em1.stderr)
             parsed_empty = mod.parse_jsonc(empty_menu.read_text(encoding="utf-8"))
             self.assertIn("apps.omatainer", parsed_empty)
@@ -479,39 +504,74 @@ class TestPackageReleaseDeterminism(unittest.TestCase):
             env["SOURCE_DATE_EPOCH"] = "1700000000"
             env["TMPDIR"] = str(base)
 
-            r1 = subprocess.run(
-                [
-                    "bash",
-                    "--",
-                    str(PACKAGE_RELEASE),
-                    "--third-party-licenses",
-                    str(fake_lic),
-                    "v0.2.0",
-                    "x86_64-unknown-linux-gnu",
-                    str(fake_bin),
-                    str(out1),
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
+            bad_env = dict(env)
+            bad_env["SOURCE_DATE_EPOCH"] = "not-a-number"
+            link_out = base / "out-link"
+            link_out.symlink_to(out1)
+
+            def run_pkg(cmd: list[str], proc_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(cmd, env=proc_env, capture_output=True, text=True)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                f1 = pool.submit(
+                    run_pkg,
+                    [
+                        "bash",
+                        "--",
+                        str(PACKAGE_RELEASE),
+                        "--third-party-licenses",
+                        str(fake_lic),
+                        "v0.2.0",
+                        "x86_64-unknown-linux-gnu",
+                        str(fake_bin),
+                        str(out1),
+                    ],
+                    env,
+                )
+                f2 = pool.submit(
+                    run_pkg,
+                    [
+                        "bash",
+                        "--",
+                        str(PACKAGE_RELEASE),
+                        "--third-party-licenses",
+                        str(fake_lic),
+                        "v0.2.0",
+                        "x86_64-unknown-linux-gnu",
+                        str(fake_bin),
+                        str(out2),
+                    ],
+                    env,
+                )
+                f_bad = pool.submit(
+                    run_pkg,
+                    [
+                        "bash",
+                        "--",
+                        str(PACKAGE_RELEASE),
+                        "v0.2.0",
+                        "x86_64-unknown-linux-gnu",
+                        str(fake_bin),
+                        str(base / "out-bad"),
+                    ],
+                    bad_env,
+                )
+                f_link = pool.submit(
+                    run_pkg,
+                    [
+                        "bash",
+                        "--",
+                        str(PACKAGE_RELEASE),
+                        "v0.2.0",
+                        "x86_64-unknown-linux-gnu",
+                        str(fake_bin),
+                        f"{link_out}/",
+                    ],
+                    env,
+                )
+                r1, r2, r_bad_sde, r_link_out = f1.result(), f2.result(), f_bad.result(), f_link.result()
+
             self.assertEqual(r1.returncode, 0, r1.stdout + r1.stderr)
-            r2 = subprocess.run(
-                [
-                    "bash",
-                    "--",
-                    str(PACKAGE_RELEASE),
-                    "--third-party-licenses",
-                    str(fake_lic),
-                    "v0.2.0",
-                    "x86_64-unknown-linux-gnu",
-                    str(fake_bin),
-                    str(out2),
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
             self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
 
             tb1 = out1 / "omatainer-v0.2.0-x86_64-unknown-linux-gnu.tar.gz"
@@ -536,42 +596,10 @@ class TestPackageReleaseDeterminism(unittest.TestCase):
                     self.assertEqual(m.mtime, 1700000000)
 
             # Reject bad SOURCE_DATE_EPOCH
-            bad_env = dict(env)
-            bad_env["SOURCE_DATE_EPOCH"] = "not-a-number"
-            r_bad_sde = subprocess.run(
-                [
-                    "bash",
-                    "--",
-                    str(PACKAGE_RELEASE),
-                    "v0.2.0",
-                    "x86_64-unknown-linux-gnu",
-                    str(fake_bin),
-                    str(base / "out-bad"),
-                ],
-                env=bad_env,
-                capture_output=True,
-                text=True,
-            )
             self.assertNotEqual(r_bad_sde.returncode, 0)
             self.assertIn("SOURCE_DATE_EPOCH", r_bad_sde.stderr)
 
             # Reject symlinked OUT_DIR (including trailing slash)
-            link_out = base / "out-link"
-            link_out.symlink_to(out1)
-            r_link_out = subprocess.run(
-                [
-                    "bash",
-                    "--",
-                    str(PACKAGE_RELEASE),
-                    "v0.2.0",
-                    "x86_64-unknown-linux-gnu",
-                    str(fake_bin),
-                    f"{link_out}/",
-                ],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
             self.assertNotEqual(r_link_out.returncode, 0)
             self.assertIn("symlink", r_link_out.stderr)
 

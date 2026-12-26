@@ -588,7 +588,7 @@ def check_policy_hygiene(root: Path, errors: list[str]) -> None:
         )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=".", help="Repository root directory")
     parser.add_argument("--expected-tag", default=None, help="Optional release tag (e.g. v0.1.2)")
@@ -598,7 +598,7 @@ def main() -> int:
         default=[],
         help="Scan a standalone text/Markdown file for policy hygiene and ANSI escapes",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     errors: list[str] = []
     if args.check_text:
