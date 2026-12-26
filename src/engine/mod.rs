@@ -59,7 +59,7 @@ pub enum ClipKind {
     Audio,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct MidiNote {
     pub pitch: u8,
     pub start: f32,
@@ -1013,7 +1013,6 @@ impl RtEngine {
                     .unwrap_or(local);
                 // trigger notes that crossed
                 if self.tracks[ti].clips[scene].kind == ClipKind::Midi && !silent {
-                    let notes = self.tracks[ti].clips[scene].notes.clone();
                     let kind = self.tracks[ti].kind;
                     let arp = self.tracks[ti]
                         .fx
@@ -1021,7 +1020,8 @@ impl RtEngine {
                         .iter()
                         .any(|s| s.id == fx::FxId::Arp && s.on);
                     if arp {
-                        let mut chord: Vec<u8> = notes
+                        let mut chord: Vec<u8> = self.tracks[ti].clips[scene]
+                            .notes
                             .iter()
                             .filter(|n| {
                                 n.start.is_finite()
@@ -1050,7 +1050,9 @@ impl RtEngine {
                             }
                         }
                     } else {
-                        for n in notes {
+                        let n_count = self.tracks[ti].clips[scene].notes.len();
+                        for ni in 0..n_count {
+                            let n = self.tracks[ti].clips[scene].notes[ni];
                             if crossed(prev, local, n.start as f64, clip_beats) {
                                 if kind == 0 {
                                     self.trig_drum(ti, n.pitch, n.vel as f32 / 127.0);
@@ -1119,15 +1121,15 @@ impl RtEngine {
 
     fn tick_drums(&mut self, ti: usize) -> f32 {
         let mut s = 0.0;
-        let samples = self.tracks[ti].drum_samples.clone();
         let sr = self.sr as f64;
-        for slot in self.tracks[ti].drum_pos.iter_mut() {
+        let track = &mut self.tracks[ti];
+        for slot in track.drum_pos.iter_mut() {
             if let Some((idx, pos)) = slot {
                 if !pos.is_finite() {
                     *slot = None;
                     continue;
                 }
-                let Some(samp) = samples.get(*idx) else {
+                let Some(samp) = track.drum_samples.get(*idx) else {
                     *slot = None;
                     continue;
                 };
