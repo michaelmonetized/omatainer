@@ -9,8 +9,9 @@ use crate::engine::dsp::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 pub const TRACKS: usize = 8;
@@ -2217,7 +2218,20 @@ fn splat(buf: &mut [f32], at: usize, samp: &Sample, vel: f32) {
     }
 }
 
-fn demo_stems(sr: u32, bpm: f32) -> (Arc<Sample>, Arc<Sample>) {
+type StemPair = (Arc<Sample>, Arc<Sample>);
+type StemCache = Mutex<HashMap<(u32, u32), StemPair>>;
+type PadBanks = Vec<[Arc<Sample>; 16]>;
+type PadBanksCache = Mutex<HashMap<u32, PadBanks>>;
+type DrumKit = [Arc<Sample>; 6];
+type DrumKitCache = Mutex<HashMap<u32, DrumKit>>;
+
+fn demo_stems(sr: u32, bpm: f32) -> StemPair {
+    static CACHE: OnceLock<StemCache> = OnceLock::new();
+    let key = (sr, bpm.to_bits());
+    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock();
+    if let Some(pair) = guard.get(&key) {
+        return pair.clone();
+    }
     let spb = sr as f64 * 60.0 / bpm.max(1.0) as f64;
     let frames = (spb * 16.0) as usize;
     let kit = build_kit(sr);
@@ -2309,7 +2323,9 @@ fn demo_stems(sr: u32, bpm: f32) -> (Arc<Sample>, Arc<Sample>) {
             data,
         })
     };
-    (mk("Drums (session)", drums), mk("Harmony (session)", harm))
+    let pair = (mk("Drums (session)", drums), mk("Harmony (session)", harm));
+    guard.insert(key, pair.clone());
+    pair
 }
 
 fn mk_samp(name: &str, sr: u32, data: Vec<f32>) -> Arc<Sample> {
@@ -2325,7 +2341,12 @@ fn mk_samp(name: &str, sr: u32, data: Vec<f32>) -> Arc<Sample> {
     })
 }
 
-fn build_pad_banks(sr: u32) -> Vec<[Arc<Sample>; 16]> {
+fn build_pad_banks(sr: u32) -> PadBanks {
+    static CACHE: OnceLock<PadBanksCache> = OnceLock::new();
+    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock();
+    if let Some(banks) = guard.get(&sr) {
+        return banks.clone();
+    }
     let kit_kinds = [0u8, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3];
     let kit_pitch = [
         1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.84, 1.12, 1.26, 0.9, 0.75, 1.2, 0.7, 1.35, 1.5, 0.62,
@@ -2338,23 +2359,30 @@ fn build_pad_banks(sr: u32) -> Vec<[Arc<Sample>; 16]> {
     let hit_pitch = [
         0.5, 0.7, 0.9, 0.6, 0.8, 1.1, 1.3, 0.75, 0.45, 1.0, 1.25, 0.85, 0.55, 1.4, 0.95, 1.7,
     ];
+    let raw_drums: [Vec<f32>; 6] = std::array::from_fn(|k| synth_drum(k as u8, sr));
     let mk_bank = |kinds: [u8; 16], pitch: [f32; 16], prefix: &str| {
         std::array::from_fn(|i| {
-            let raw = synth_drum(kinds[i], sr);
-            let data = resample_mono(&raw, pitch[i]);
+            let data = resample_mono(&raw_drums[kinds[i] as usize], pitch[i]);
             mk_samp(&format!("{prefix}-{i}"), sr, data)
         })
     };
-    vec![
+    let banks = vec![
         mk_bank(kit_kinds, kit_pitch, "kit"),
         mk_bank(perc_kinds, perc_pitch, "perc"),
         mk_bank(hit_kinds, hit_pitch, "hit"),
-    ]
+    ];
+    guard.insert(sr, banks.clone());
+    banks
 }
 
-fn build_kit(sr: u32) -> [Arc<Sample>; 6] {
+fn build_kit(sr: u32) -> DrumKit {
+    static CACHE: OnceLock<DrumKitCache> = OnceLock::new();
+    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock();
+    if let Some(kit) = guard.get(&sr) {
+        return kit.clone();
+    }
     let names = ["Kick", "Snare", "Hat", "Clap", "OpenHat", "Tom"];
-    std::array::from_fn(|i| {
+    let kit: [Arc<Sample>; 6] = std::array::from_fn(|i| {
         let data = synth_drum(i as u8, sr);
         let peaks = Arc::new(peaks_3band(&data, 1, 128));
         Arc::new(Sample {
@@ -2366,7 +2394,9 @@ fn build_kit(sr: u32) -> [Arc<Sample>; 6] {
             path: format!("builtin:{names}", names = names[i]),
             data,
         })
-    })
+    });
+    guard.insert(sr, kit.clone());
+    kit
 }
 
 pub struct Engine {
