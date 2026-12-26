@@ -7,3 +7,7 @@ __pycache__/
 .env*
 *.key
 *.pem
+*.p12
+*.pfx
+*.secret
+*.log

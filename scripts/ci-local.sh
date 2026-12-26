@@ -321,36 +321,122 @@ else:
 PY
 }
 
-CANON_HOME="$(validate_dir_py absdir "${HOME:-}" "HOME")"
-
+# Validate startup directories in a single Python invocation (preserving exact
+# check order and fail-closed symlink/newline/'..'/'/' semantics).
 SCRIPT_SOURCE="${BASH_SOURCE[0]}"
-[[ -f "$SCRIPT_SOURCE" && ! -L "$SCRIPT_SOURCE" ]] || die "Refusing missing or symlinked script path: $SCRIPT_SOURCE"
-SCRIPT_PARENT="$(dirname -- "$SCRIPT_SOURCE")"
-SCRIPT_DIR="$(validate_dir_py dir "$SCRIPT_PARENT" "script directory")"
-SCRIPT_REPO_DIR="$(validate_dir_py dir "$SCRIPT_DIR/.." "script repository directory")"
+validate_startup_dirs() {
+  python3 -I -B - "${HOME:-}" "$SCRIPT_SOURCE" "${FLEET_CI_REPO_DIR:-}" "${_OMATAINER_CI_ACTIVE_REPO:-}" "${TMPDIR:-}" <<'PY'
+import os
+import stat
+import sys
 
-if [[ -n "${FLEET_CI_REPO_DIR:-}" ]]; then
-  REPO_DIR="$(validate_dir_py dir "$FLEET_CI_REPO_DIR" "FLEET_CI_REPO_DIR")"
-else
-  REPO_DIR="$SCRIPT_REPO_DIR"
-fi
+home_raw, script_source, fleet_repo_raw, active_repo, tmpdir_raw = sys.argv[1:6]
 
-if [[ "${_OMATAINER_CI_ACTIVE_REPO:-}" == "$REPO_DIR" ]]; then
-  die "Refusing nested recursive invocation on $REPO_DIR"
+
+def fail(msg: str) -> None:
+    sys.stderr.write(f"ERROR [ci-local]: {msg}\n")
+    sys.exit(1)
+
+
+def validate(mode: str, raw: str, label: str) -> str:
+    if not raw:
+        fail(f"{label} is empty")
+    if "\n" in raw or "\r" in raw:
+        fail(f"refusing newline in {label}")
+
+    trimmed = raw.rstrip("/") or "/"
+    if trimmed == "/":
+        fail(f"refusing root directory as {label}")
+
+    if mode == "tmpdir":
+        if not os.path.isabs(trimmed):
+            fail(f"{label} must be an absolute path: {raw}")
+        parts = [p for p in trimmed.split("/") if p]
+        if ".." in parts:
+            fail(f"refusing '..' component in {label}: {raw}")
+        cur = ""
+        st = None
+        for part in parts:
+            cur = f"{cur}/{part}"
+            try:
+                st = os.lstat(cur)
+            except OSError as exc:
+                fail(f"{label} path inaccessible ({cur}): {exc}")
+            if stat.S_ISLNK(st.st_mode):
+                fail(f"refusing symlinked {label} or symlink component: {raw} ({cur})")
+        if st is None or not stat.S_ISDIR(st.st_mode):
+            fail(f"{label} is not a directory: {raw}")
+        canon = os.path.realpath(trimmed, strict=True)
+        norm = os.path.normpath(trimmed)
+        if canon != norm or canon == "/":
+            fail(f"refusing {label} resolving through symlink or root: {raw} -> {canon}")
+        return canon
+
+    if mode == "absdir":
+        if not os.path.isabs(trimmed):
+            fail(f"{label} must be an absolute path: {raw}")
+        if ".." in [p for p in trimmed.split("/") if p]:
+            fail(f"refusing '..' component in {label}: {raw}")
+
+    try:
+        st = os.lstat(trimmed)
+    except OSError as exc:
+        fail(f"{label} does not exist: {raw} ({exc})")
+    if stat.S_ISLNK(st.st_mode):
+        fail(f"refusing symlink {label}: {raw}")
+    if not stat.S_ISDIR(st.st_mode):
+        fail(f"{label} is not a directory: {raw}")
+    canon = os.path.realpath(trimmed, strict=True)
+    if canon == "/":
+        fail(f"refusing root directory as {label}")
+    return canon
+
+
+canon_home = validate("absdir", home_raw, "HOME")
+try:
+    st_src = os.lstat(script_source)
+except OSError:
+    fail(f"Refusing missing or symlinked script path: {script_source}")
+if stat.S_ISLNK(st_src.st_mode) or not stat.S_ISREG(st_src.st_mode):
+    fail(f"Refusing missing or symlinked script path: {script_source}")
+
+script_parent = os.path.dirname(script_source) or "."
+script_dir = validate("dir", script_parent, "script directory")
+script_repo_dir = validate("dir", os.path.join(script_dir, ".."), "script repository directory")
+repo_dir = validate("dir", fleet_repo_raw, "FLEET_CI_REPO_DIR") if fleet_repo_raw else script_repo_dir
+
+if active_repo and active_repo == repo_dir:
+    fail(f"Refusing nested recursive invocation on {repo_dir}")
+
+tmp_canon = validate("tmpdir", tmpdir_raw, "TMPDIR") if tmpdir_raw else ""
+if tmp_canon and (tmp_canon == repo_dir or tmp_canon.startswith(repo_dir + "/")):
+    fail(f"Refusing TMPDIR inside repository directory: {tmp_canon} (repo: {repo_dir})")
+
+sys.stdout.write(f"{canon_home}\0{script_dir}\0{script_repo_dir}\0{repo_dir}\0{tmp_canon}\0")
+PY
+}
+
+_ci_startup_vals=()
+while IFS= read -r -d '' _ci_item; do
+  _ci_startup_vals+=("$_ci_item")
+done < <(validate_startup_dirs)
+if (( ${#_ci_startup_vals[@]} != 5 )); then
+  exit 1
 fi
+CANON_HOME="${_ci_startup_vals[0]}"
+SCRIPT_DIR="${_ci_startup_vals[1]}"
+SCRIPT_REPO_DIR="${_ci_startup_vals[2]}"
+REPO_DIR="${_ci_startup_vals[3]}"
+tmp_canon="${_ci_startup_vals[4]}"
+unset _ci_startup_vals _ci_item
+
 export _OMATAINER_CI_ACTIVE_REPO="$REPO_DIR"
 
-# Validate caller TMPDIR BEFORE changing directory. Fail closed on invalid,
-# symlinked, ancestor-symlinked, relative, '..', '/', or in-repo TMPDIR.
 # Adopt caller TMPDIR directly (without deleting it on exit) only when it is
 # disk-backed inside canonical $HOME; otherwise upgrade cleanly to a private
 # 0700 dir under $CANON_HOME/.cache to stay off RAM-backed /tmp tmpfs.
 use_caller_tmp=0
-if [[ -n "${TMPDIR:-}" ]]; then
-  tmp_canon="$(validate_dir_py tmpdir "$TMPDIR" "TMPDIR")"
-  if [[ "$tmp_canon" == "$REPO_DIR" || "$tmp_canon" == "$REPO_DIR/"* ]]; then
-    die "Refusing TMPDIR inside repository directory: $tmp_canon (repo: $REPO_DIR)"
-  fi
+if [[ -n "$tmp_canon" ]]; then
   tmp_fs="$(LC_ALL=C stat -f -c '%T' -- "$tmp_canon" 2>/dev/null || true)"
   if [[ "$tmp_canon" == "$CANON_HOME/"* && "$tmp_fs" != "tmpfs" && "$tmp_fs" != "ramfs" ]]; then
     export TMPDIR="$tmp_canon"
@@ -431,7 +517,11 @@ detect_git_repo() {
     command -v git >/dev/null 2>&1 || die "Repository contains .git but git is not found on PATH"
     local git_top canon_top
     git_top="$(git rev-parse --show-toplevel)" || die "Failed to inspect git repository at $REPO_DIR"
-    canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
+    if [[ "$git_top" == "$REPO_DIR" ]]; then
+      canon_top="$REPO_DIR"
+    else
+      canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
+    fi
     [[ "$canon_top" == "$REPO_DIR" ]] || die "git toplevel ($canon_top) does not match repository root ($REPO_DIR)"
     IN_GIT_REPO=1
   fi
@@ -459,28 +549,26 @@ check_no_gitleaks_overrides() {
   if [[ -e "$REPO_DIR/.git" && ! -L "$REPO_DIR/.git" && ( -d "$REPO_DIR/.git" || -f "$REPO_DIR/.git" ) ]] \
     && command -v git >/dev/null 2>&1; then
     local git_top canon_top
-    if git_top="$(git rev-parse --show-toplevel 2>/dev/null)" \
-      && canon_top="$(validate_dir_py dir "$git_top" "git toplevel" 2>/dev/null)" \
-      && [[ "$canon_top" == "$REPO_DIR" ]]; then
-      python3 -I -B - <<'PY'
-import subprocess
-import sys
-
-proc = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
-bad = []
-for raw in proc.stdout.split(b"\0"):
-    if not raw:
-        continue
-    rel = raw.decode("utf-8", errors="replace")
-    parts = rel.split("/")
-    if any(p in (".gitleaks.toml", ".gitleaksignore") for p in parts):
-        bad.append(rel)
-if bad:
-    sys.stderr.write("ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n")
-    for item in bad:
-        sys.stderr.write(f"  {item}\n")
-    sys.exit(1)
-PY
+    if git_top="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+      if [[ "$git_top" == "$REPO_DIR" ]]; then
+        canon_top="$REPO_DIR"
+      else
+        canon_top="$(validate_dir_py dir "$git_top" "git toplevel" 2>/dev/null || true)"
+      fi
+      if [[ "$canon_top" == "$REPO_DIR" ]]; then
+        local -a tracked_bad=()
+        local rel=""
+        while IFS= read -r -d '' rel; do
+          case "/$rel/" in
+            */.gitleaks.toml/*|*/.gitleaksignore/*) tracked_bad+=("$rel") ;;
+          esac
+        done < <(git ls-files -z)
+        if (( ${#tracked_bad[@]} > 0 )); then
+          printf 'ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n' >&2
+          printf '  %s\n' "${tracked_bad[@]}" >&2
+          return 1
+        fi
+      fi
     fi
   fi
 
