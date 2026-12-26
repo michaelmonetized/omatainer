@@ -5,6 +5,7 @@ use eframe::egui::{
     self, Align, Color32, FontId, Key, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
 use std::collections::HashSet;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -133,8 +134,10 @@ pub fn scan_music_dirs(roots: &[PathBuf]) -> Vec<LibItem> {
             ) {
                 continue;
             }
-            let canon_file = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-            if !seen_files.insert(canon_file) {
+            let Ok(meta) = std::fs::metadata(p) else {
+                continue;
+            };
+            if !seen_files.insert((meta.dev(), meta.ino())) {
                 continue;
             }
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
