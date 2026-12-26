@@ -26,7 +26,12 @@ toml = "0.8"
 walkdir = "2"
 
 [profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
 opt-level = 1
+debug = 0
 
 [profile.release]
 lto = false
