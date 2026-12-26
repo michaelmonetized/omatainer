@@ -844,14 +844,18 @@ if [[ -z "$CI_TEST_JOBS" ]]; then
   else
     CI_TEST_JOBS=4
   fi
+  _total_mb=0
   _avail_mb=0
   if [[ -r /proc/meminfo ]]; then
+    _total_mb="$(awk '$1 == "MemTotal:" { printf "%d\n", int($2 / 1024); exit }' /proc/meminfo)"
     _avail_mb="$(awk '$1 == "MemAvailable:" { printf "%d\n", int($2 / 1024); exit }' /proc/meminfo)"
   fi
-  if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb > 0 && _avail_mb < 2048 )); then
-    (( CI_TEST_JOBS > 2 )) && CI_TEST_JOBS=2
-  elif [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb >= 2048 && _avail_mb < 4096 )); then
-    (( CI_TEST_JOBS > 4 )) && CI_TEST_JOBS=4
+  if [[ "$_total_mb" =~ ^[0-9]+$ ]] && (( _total_mb > 0 && _total_mb < 8192 )); then
+    if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb > 0 && _avail_mb < 1536 )); then
+      (( CI_TEST_JOBS > 2 )) && CI_TEST_JOBS=2
+    else
+      (( CI_TEST_JOBS > 3 )) && CI_TEST_JOBS=3
+    fi
   else
     (( CI_TEST_JOBS > 8 )) && CI_TEST_JOBS=8
   fi

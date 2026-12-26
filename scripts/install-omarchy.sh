@@ -26,6 +26,7 @@ MANIFEST=""
 BACKUP_SEQ=0
 PLUGIN_BAK=""
 HYPR_BASELINE_ERRORS=""
+CHILD_PID=""
 STAGING_TEMPS=()
 
 usage() {
@@ -332,6 +333,11 @@ cleanup_tx() {
 
 on_signal() {
   local code="$1"
+  if [[ -n "${CHILD_PID:-}" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  CHILD_PID=""
   exit "$code"
 }
 
@@ -664,8 +670,15 @@ validate_hyprland() {
   fi
 
   info "validating Hyprland configuration"
-  local reload_out
-  if ! reload_out="$(hyprctl reload 2>&1)"; then
+  local reload_log="$TX_DIR/hyprctl-reload.out"
+  local reload_rc=0
+  hyprctl reload >"$reload_log" 2>&1 &
+  CHILD_PID=$!
+  wait "$CHILD_PID" || reload_rc=$?
+  CHILD_PID=""
+  if [[ "$reload_rc" -ne 0 ]]; then
+    local reload_out=""
+    reload_out="$(cat "$reload_log" 2>/dev/null || true)"
     die "hyprctl reload failed: $reload_out"
   fi
 

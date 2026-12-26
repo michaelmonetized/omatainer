@@ -326,7 +326,8 @@ fetch_https_file() {
         die "failed to download $url (${err_msg:-curl error}). Check your network or pass --version <tag>. No files were changed."
       fi
     else
-      if ! curl \
+      local dl_rc=0
+      curl \
         --proto '=https' \
         --proto-redir '=https' \
         --tlsv1.2 \
@@ -341,7 +342,11 @@ fetch_https_file() {
         --retry-connrefused \
         "${extra[@]}" \
         -o "$dest" \
-        -- "$url" 2>"$err_file"; then
+        -- "$url" 2>"$err_file" &
+      CHILD_PID=$!
+      wait "$CHILD_PID" || dl_rc=$?
+      CHILD_PID=""
+      if [[ "$dl_rc" -ne 0 ]]; then
         local err_msg=""
         err_msg="$(sanitize_err_file "$err_file")"
         rm -f -- "$dest" "$err_file"

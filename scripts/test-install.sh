@@ -149,12 +149,51 @@ make_allowlist_bin() {
   local dir="$1"
   shift
   mkdir -p "$dir"
-  local cmd p
+  local cmd p resolved sdir
+  local -a search_dirs=()
+  IFS=':' read -r -a search_dirs <<< "${PATH:-}"
+  search_dirs+=("/usr/local/bin" "/usr/bin" "/bin")
   for cmd in "$@"; do
-    p="$(command -v "$cmd" 2>/dev/null || true)"
+    p=""
+    for sdir in "${search_dirs[@]}"; do
+      [[ -n "$sdir" && -x "$sdir/$cmd" && ! -d "$sdir/$cmd" ]] || continue
+      resolved="$(readlink -f -- "$sdir/$cmd" 2>/dev/null || true)"
+      [[ -n "$resolved" && -x "$resolved" ]] || continue
+      case "$(basename -- "$resolved")" in
+        mise|asdf|shim) continue ;;
+      esac
+      p="$resolved"
+      break
+    done
+    if [[ -z "$p" ]]; then
+      p="$(command -v "$cmd" 2>/dev/null || true)"
+    fi
     [[ -n "$p" ]] && ln -sf "$p" "$dir/$cmd"
   done
 }
+
+# Ensure a clean non-shim python3 is available ahead of version-manager shims
+# so sandboxed tests with temporary HOME directories never hit shim trust errors.
+_ensure_real_python3_path() {
+  local cur="" res="" sdir=""
+  cur="$(command -v python3 2>/dev/null || true)"
+  [[ -n "$cur" ]] || return 0
+  res="$(readlink -f -- "$cur" 2>/dev/null || true)"
+  case "$(basename -- "${res:-}")" in
+    mise|asdf|shim)
+      local py_bin="$SANDBOX_ROOT/real_py_bin"
+      mkdir -p "$py_bin"
+      for sdir in /usr/local/bin /usr/bin /bin; do
+        if [[ -x "$sdir/python3" && ! -d "$sdir/python3" ]]; then
+          ln -sf "$sdir/python3" "$py_bin/python3"
+          export PATH="$py_bin:$PATH"
+          return 0
+        fi
+      done
+      ;;
+  esac
+}
+_ensure_real_python3_path
 
 seed_omarchy_home() {
   local home="$1"
@@ -482,8 +521,11 @@ case "${1:-}" in
   version) exit 0 ;;
   configerrors) echo "ok"; exit 0 ;;
   reload)
-    : > "$READY_FILE"
-    sleep 5
+    if [[ ! -f "$READY_FILE" ]]; then
+      : > "$READY_FILE"
+      exec sleep 5
+    fi
+    exit 0
     ;;
 esac
 EOF
@@ -1069,7 +1111,7 @@ fi
 echo "\$url" >> "$curl_log"
 if [[ -n "\${STUB_CURL_READY:-}" ]]; then
   : > "\$STUB_CURL_READY"
-  sleep 5
+  exec sleep 5
 fi
 if [[ "\${STUB_CURL_FAIL_ON:-}" != "" && "\$url" == *"\$STUB_CURL_FAIL_ON"* ]]; then
   if [[ -n "\$out_file" ]]; then printf 'partial' > "\$out_file"; fi
@@ -1341,12 +1383,9 @@ test_release_helper_scripts() {
 assert_no_ansi_file() {
   local f="$1"
   local label="$2"
-  python3 -I -B - "$f" "$label" <<'PY'
-import pathlib, sys
-data = pathlib.Path(sys.argv[1]).read_bytes()
-if b"\x1b" in data:
-    raise SystemExit(f"FAIL: raw ANSI escape found in {sys.argv[2]}")
-PY
+  if LC_ALL=C grep -q $'\x1b' -- "$f" 2>/dev/null; then
+    fail "raw ANSI escape found in $label"
+  fi
 }
 
 test_release_local_cli_and_guards() {
@@ -1418,8 +1457,6 @@ test_release_local_cli_and_guards() {
   done
 
   # 4. Path safety: symlinks, /, ///, //root, //tmp, $ROOT, nested overlap
-  mkdir -p "$ROOT/target"
-  DISK_WORK="$(mktemp -d "$ROOT/target/.test-release-local.XXXXXX")"
   mkdir -p "$DISK_WORK/real_dir" "$DISK_WORK/ok_cache" "$DISK_WORK/ok_out"
   ln -s "$DISK_WORK/real_dir" "$DISK_WORK/sym_out"
   ln -s "$DISK_WORK/real_dir" "$DISK_WORK/sym_cache"
@@ -1942,18 +1979,115 @@ test_check_release_integrity_negative_fixtures() {
   pass "check-release-integrity.py negative fixtures (release-local.sh, digest parity, RELEASING.md, --check-text)"
 }
 
-test_vanilla_hyprland_standalone
-test_install_omarchy_binary_flag
-test_unpacked_tarball_install
-test_install_sh_cli_and_piped
-test_sha256sums_edge_cases
-test_tarball_security
-test_downloader_stubs_and_signals
-test_os_arch_detection
-test_delegated_rollback
-test_release_helper_scripts
-test_release_local_cli_and_guards
-test_release_local_publish_sandbox
-test_check_release_integrity_negative_fixtures
+# Pre-create disk-backed work dir before parallel modular tests run.
+mkdir -p "$ROOT/target"
+DISK_WORK="$(mktemp -d "$ROOT/target/.test-release-local.XXXXXX")"
+
+INSTALL_TEST_JOBS="${INSTALL_TEST_JOBS:-}"
+if [[ -z "$INSTALL_TEST_JOBS" ]]; then
+  _cpus="$(nproc 2>/dev/null || echo 4)"
+  if [[ "$_cpus" =~ ^[1-9][0-9]*$ ]]; then
+    INSTALL_TEST_JOBS="$_cpus"
+  else
+    INSTALL_TEST_JOBS=4
+  fi
+  _total_mb=0
+  _avail_mb=0
+  if [[ -r /proc/meminfo ]]; then
+    _total_mb="$(awk '$1 == "MemTotal:" { printf "%d\n", int($2 / 1024); exit }' /proc/meminfo)"
+    _avail_mb="$(awk '$1 == "MemAvailable:" { printf "%d\n", int($2 / 1024); exit }' /proc/meminfo)"
+  fi
+  if [[ "$_total_mb" =~ ^[0-9]+$ ]] && (( _total_mb > 0 && _total_mb < 8192 )); then
+    if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb > 0 && _avail_mb < 1536 )); then
+      (( INSTALL_TEST_JOBS > 2 )) && INSTALL_TEST_JOBS=2
+    else
+      (( INSTALL_TEST_JOBS > 3 )) && INSTALL_TEST_JOBS=3
+    fi
+  else
+    (( INSTALL_TEST_JOBS > 6 )) && INSTALL_TEST_JOBS=6
+  fi
+fi
+
+MODULAR_TESTS=(
+  test_vanilla_hyprland_standalone
+  test_install_omarchy_binary_flag
+  test_unpacked_tarball_install
+  test_install_sh_cli_and_piped
+  test_sha256sums_edge_cases
+  test_tarball_security
+  test_downloader_stubs_and_signals
+  test_os_arch_detection
+  test_delegated_rollback
+  test_release_helper_scripts
+  test_release_local_cli_and_guards
+  test_release_local_publish_sandbox
+  test_check_release_integrity_negative_fixtures
+)
+
+declare -A _MT_PIDS=()
+declare -A _MT_RCS=()
+declare -a _MT_ACTIVE=()
+
+_mt_reap_one() {
+  local -a next_active=()
+  local pid="" reaped=0
+  for pid in "${_MT_ACTIVE[@]}"; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      local rc=0
+      wait "$pid" || rc=$?
+      _MT_RCS["$pid"]="$rc"
+      reaped=1
+    else
+      next_active+=("$pid")
+    fi
+  done
+  if (( reaped == 0 && ${#next_active[@]} > 0 )); then
+    pid="${next_active[0]}"
+    local rc=0
+    wait "$pid" || rc=$?
+    _MT_RCS["$pid"]="$rc"
+    next_active=("${next_active[@]:1}")
+  fi
+  _MT_ACTIVE=("${next_active[@]}")
+}
+
+for _mt in "${MODULAR_TESTS[@]}"; do
+  while (( ${#_MT_ACTIVE[@]} >= INSTALL_TEST_JOBS )); do
+    _mt_reap_one
+  done
+  (
+    trap - EXIT
+    export TMPDIR="$SANDBOX_ROOT/tmp_${_mt}"
+    mkdir -p "$TMPDIR"
+    "$_mt"
+  ) >"$SANDBOX_ROOT/_${_mt}.log" 2>&1 &
+  _pid=$!
+  _MT_PIDS["$_mt"]="$_pid"
+  _MT_ACTIVE+=("$_pid")
+done
+
+for _mt in "${MODULAR_TESTS[@]}"; do
+  _pid="${_MT_PIDS[$_mt]}"
+  if [[ -z "${_MT_RCS[$_pid]+x}" ]]; then
+    _rc=0
+    wait "$_pid" || _rc=$?
+    _MT_RCS["$_pid"]="$_rc"
+  fi
+done
+
+_mt_failed=0
+for _mt in "${MODULAR_TESTS[@]}"; do
+  _pid="${_MT_PIDS[$_mt]}"
+  _rc="${_MT_RCS[$_pid]}"
+  if [[ "$_rc" -eq 0 ]]; then
+    cat "$SANDBOX_ROOT/_${_mt}.log"
+  else
+    cat "$SANDBOX_ROOT/_${_mt}.log" >&2
+    _mt_failed=1
+  fi
+done
+if (( _mt_failed != 0 )); then
+  exit 1
+fi
 
 echo "ALL INSTALLER TESTS PASSED"
