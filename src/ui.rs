@@ -5,6 +5,7 @@ use eframe::egui::{
     self, Align, Color32, FontId, Key, PointerButton, Pos2, Rect, RichText, Sense, Stroke, Ui, Vec2,
 };
 use std::collections::HashSet;
+#[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -105,6 +106,40 @@ pub fn default_music_roots() -> Vec<PathBuf> {
     vec![home.join("Music"), home.join("music")]
 }
 
+#[derive(Hash, PartialEq, Eq)]
+enum FileDedupKey {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    Path(PathBuf),
+}
+
+fn is_audio_extension(p: &std::path::Path) -> bool {
+    let Some(ext) = p.extension().and_then(|x| x.to_str()) else {
+        return false;
+    };
+    ext.eq_ignore_ascii_case("wav")
+        || ext.eq_ignore_ascii_case("mp3")
+        || ext.eq_ignore_ascii_case("flac")
+        || ext.eq_ignore_ascii_case("ogg")
+        || ext.eq_ignore_ascii_case("aiff")
+        || ext.eq_ignore_ascii_case("aif")
+        || ext.eq_ignore_ascii_case("m4a")
+        || ext.eq_ignore_ascii_case("aac")
+}
+
+fn file_dedup_key(p: &std::path::Path, meta: &std::fs::Metadata) -> FileDedupKey {
+    #[cfg(unix)]
+    {
+        let ino = meta.ino();
+        if ino != 0 {
+            return FileDedupKey::Inode(meta.dev(), ino);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    FileDedupKey::Path(std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()))
+}
+
 pub fn scan_music_dirs(roots: &[PathBuf]) -> Vec<LibItem> {
     let mut items = builtin_crate_items();
     let mut seen_roots = HashSet::new();
@@ -118,26 +153,26 @@ pub fn scan_music_dirs(roots: &[PathBuf]) -> Vec<LibItem> {
         if !seen_roots.insert(canon_root) {
             continue;
         }
-        for e in WalkDir::new(root).max_depth(6).into_iter().flatten() {
-            let p = e.path();
-            if !p.is_file() {
+        for e in WalkDir::new(root)
+            .max_depth(6)
+            .sort_by_file_name()
+            .into_iter()
+            .flatten()
+        {
+            if e.file_type().is_dir() {
                 continue;
             }
-            let ext = p
-                .extension()
-                .and_then(|x| x.to_str())
-                .unwrap_or("")
-                .to_lowercase();
-            if !matches!(
-                ext.as_str(),
-                "wav" | "mp3" | "flac" | "ogg" | "aiff" | "aif" | "m4a" | "aac"
-            ) {
+            let p = e.path();
+            if !is_audio_extension(p) {
                 continue;
             }
             let Ok(meta) = std::fs::metadata(p) else {
                 continue;
             };
-            if !seen_files.insert((meta.dev(), meta.ino())) {
+            if !meta.is_file() {
+                continue;
+            }
+            if !seen_files.insert(file_dedup_key(p, &meta)) {
                 continue;
             }
             let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("track");
@@ -2169,6 +2204,7 @@ fn eq_to_knob(g: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::symlink;
 
     fn key_ev(key: Key, mods: egui::Modifiers) -> egui::Event {
@@ -2200,6 +2236,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn scan_music_dirs_deduplicates_symlinked_roots_and_sorts() {
         let nanos = SystemTime::now()
@@ -2221,6 +2258,65 @@ mod tests {
         assert_eq!(items.len(), 4);
         let bpms: Vec<i32> = items.iter().map(|i| i.bpm.round() as i32).collect();
         assert_eq!(bpms, vec![118, 124, 124, 132]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn scan_music_dirs_handles_symlinks_loops_hardlinks_deterministically() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "omatainer-scan-edge-{}-{nanos}",
+            std::process::id()
+        ));
+        let music = base.join("Music");
+        let sub = music.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        // Hardlink pair in same dir -> deterministic lexicographically first winner ("Alpha")
+        let alpha = music.join("Artist - Alpha 128 Am.wav");
+        let zeta_hl = music.join("Artist - Zeta 128 Am.wav");
+        std::fs::write(&alpha, b"audio-1").unwrap();
+        std::fs::hard_link(&alpha, &zeta_hl).unwrap();
+
+        // File + symlink to same file -> deterministic lexicographically first winner ("Beta")
+        let beta = music.join("Artist - Beta 130 C.wav");
+        let sym_beta = music.join("Artist - SymBeta 130 C.wav");
+        std::fs::write(&beta, b"audio-2").unwrap();
+        symlink(&beta, &sym_beta).unwrap();
+
+        // Case-insensitive extension
+        let upper = music.join("Artist - Upper 126 Dm.WAV");
+        std::fs::write(&upper, b"audio-3").unwrap();
+
+        // Broken symlink, file symlink cycle, directory symlink cycle, and symlink-to-dir named *.wav
+        symlink(music.join("missing.wav"), music.join("broken.wav")).unwrap();
+        symlink(music.join("loop_b.wav"), music.join("loop_a.wav")).unwrap();
+        symlink(music.join("loop_a.wav"), music.join("loop_b.wav")).unwrap();
+        symlink(&music, sub.join("dir_cycle")).unwrap();
+        symlink(&sub, music.join("dir_alias.wav")).unwrap();
+
+        let items = scan_music_dirs(&[music]);
+        let files: Vec<&PathBuf> = items
+            .iter()
+            .filter_map(|i| match &i.source {
+                LibSource::File(p) => Some(p),
+                LibSource::Builtin(_) => None,
+            })
+            .collect();
+        assert_eq!(files.len(), 3, "unexpected scanned files: {files:?}");
+        assert!(files.contains(&&alpha), "hardlink dedup must pick Alpha");
+        assert!(!files.contains(&&zeta_hl), "hardlink duplicate Zeta leaked");
+        assert!(files.contains(&&beta), "symlink dedup must pick Beta");
+        assert!(
+            !files.contains(&&sym_beta),
+            "symlink duplicate SymBeta leaked"
+        );
+        assert!(files.contains(&&upper), "uppercase .WAV should be scanned");
 
         let _ = std::fs::remove_dir_all(&base);
     }

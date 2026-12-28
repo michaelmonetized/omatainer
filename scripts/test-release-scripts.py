@@ -62,13 +62,39 @@ def call_main(name: str, script: Path, *args: str, pass_argv0: bool = False) -> 
     mod = load_module(name, script)
     out = io.StringIO()
     err = io.StringIO()
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-        try:
-            argv = [str(script), *args] if pass_argv0 else list(args)
-            rc = mod.main(argv)
-        except SystemExit as exc:
-            rc = exc.code if isinstance(exc.code, int) else 1
-    return subprocess.CompletedProcess([str(script), *args], int(rc or 0), out.getvalue(), err.getvalue())
+    orig_cwd = os.getcwd()
+    orig_env = dict(os.environ)
+    rc: int
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            try:
+                argv = [str(script), *args] if pass_argv0 else list(args)
+                raw_rc = mod.main(argv)
+            except SystemExit as exc:
+                if exc.code is None:
+                    rc = 0
+                elif isinstance(exc.code, int) and not isinstance(exc.code, bool):
+                    rc = exc.code
+                else:
+                    err.write(f"{exc.code}\n")
+                    rc = 1
+            else:
+                if not isinstance(raw_rc, int) or isinstance(raw_rc, bool):
+                    raise AssertionError(f"{name}.main returned non-int exit code: {raw_rc!r}")
+                rc = raw_rc
+    finally:
+        cwd_changed = os.getcwd() != orig_cwd
+        env_changed = dict(os.environ) != orig_env
+        if cwd_changed:
+            os.chdir(orig_cwd)
+        if env_changed:
+            os.environ.clear()
+            os.environ.update(orig_env)
+        if cwd_changed or env_changed:
+            raise AssertionError(
+                f"{name}.main leaked process state (cwd_changed={cwd_changed}, env_changed={env_changed})"
+            )
+    return subprocess.CompletedProcess([str(script), *args], rc, out.getvalue(), err.getvalue())
 
 
 def build_valid_repo_fixture(repo: Path, version: str = "0.2.0") -> None:
@@ -306,6 +332,24 @@ class TestCheckReleaseIntegrity(unittest.TestCase):
                 chk = call_main("check_release_integrity", CHECK_INTEGRITY, "--check-text", str(txt))
                 self.assertEqual(chk.returncode, 1, f"{label} should fail hygiene")
 
+            # CLI subprocess boundary check for --check-text (verifies argv=None path)
+            clean_txt = base / "clean-cli.md"
+            clean_txt.write_text("# Clean release notes\n\nAll good.\n", encoding="utf-8")
+            cli_ok = run_py(CHECK_INTEGRITY, "--check-text", str(clean_txt))
+            self.assertEqual(cli_ok.returncode, 0, cli_ok.stdout + cli_ok.stderr)
+            self.assertIn("PASS: text hygiene checks passed", cli_ok.stdout)
+
+            bad_cli_txt = base / "bad-cli.md"
+            bad_cli_txt.write_text("Color \x1b[31mred\x1b[0m text.\n", encoding="utf-8")
+            cli_bad = run_py(CHECK_INTEGRITY, "--check-text", str(bad_cli_txt))
+            self.assertEqual(cli_bad.returncode, 1)
+            self.assertIn("ANSI", cli_bad.stderr)
+
+            # call_main preserves SystemExit(0) on --help without mutating cwd/env
+            help_res = call_main("check_release_integrity", CHECK_INTEGRITY, "--help")
+            self.assertEqual(help_res.returncode, 0)
+            self.assertIn("--check-text", help_res.stdout)
+
 
 class TestRenderReleaseNotes(unittest.TestCase):
     def test_self_test_and_fenced_changelog_and_override_blank_lines(self) -> None:
@@ -506,8 +550,10 @@ class TestPackageReleaseDeterminism(unittest.TestCase):
 
             bad_env = dict(env)
             bad_env["SOURCE_DATE_EPOCH"] = "not-a-number"
+            link_target = base / "link-target"
+            link_target.mkdir()
             link_out = base / "out-link"
-            link_out.symlink_to(out1)
+            link_out.symlink_to(link_target)
 
             def run_pkg(cmd: list[str], proc_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
                 return subprocess.run(cmd, env=proc_env, capture_output=True, text=True)
@@ -598,10 +644,12 @@ class TestPackageReleaseDeterminism(unittest.TestCase):
             # Reject bad SOURCE_DATE_EPOCH
             self.assertNotEqual(r_bad_sde.returncode, 0)
             self.assertIn("SOURCE_DATE_EPOCH", r_bad_sde.stderr)
+            self.assertFalse((base / "out-bad").exists(), "bad SOURCE_DATE_EPOCH must not create out-bad")
 
             # Reject symlinked OUT_DIR (including trailing slash)
             self.assertNotEqual(r_link_out.returncode, 0)
             self.assertIn("symlink", r_link_out.stderr)
+            self.assertFalse(any(link_target.iterdir()), "symlinked OUT_DIR must not write into link target")
 
 
 class TestGenerateThirdPartyLicenses(unittest.TestCase):
@@ -639,4 +687,6 @@ class TestGenerateThirdPartyLicenses(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main(verbosity=2)
+    prog = unittest.main(verbosity=2, exit=False)
+    if prog.result.testsRun == 0 or not prog.result.wasSuccessful():
+        raise SystemExit(1)

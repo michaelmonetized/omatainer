@@ -18,6 +18,7 @@ MAX_TAR_ENTRIES=200
 
 WORK_DIR=""
 CHILD_PID=""
+CLEANUP_DONE=0
 
 usage() {
   cat <<'EOF'
@@ -55,19 +56,29 @@ info() {
 }
 
 cleanup() {
-  if [[ -n "$WORK_DIR" && "$WORK_DIR" != "/" && -d "$WORK_DIR" ]]; then
-    chmod -R u+rwx -- "$WORK_DIR" 2>/dev/null || true
-    rm -rf -- "$WORK_DIR"
+  local rc=$?
+  if (( CLEANUP_DONE == 1 )); then
+    return "$rc"
   fi
+  CLEANUP_DONE=1
+  trap '' INT TERM HUP
+  set +e
+  if [[ -n "$WORK_DIR" && "$WORK_DIR" != "/" && ! -L "$WORK_DIR" && -d "$WORK_DIR" ]]; then
+    chmod -R u+rwx -- "$WORK_DIR" 2>/dev/null || true
+    rm -rf -- "$WORK_DIR" || true
+  fi
+  return "$rc"
 }
 
 on_signal() {
   local code="$1"
-  if [[ -n "$CHILD_PID" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+  trap '' INT TERM HUP
+  set +e
+  if [[ -n "${CHILD_PID:-}" ]]; then
     kill -TERM "$CHILD_PID" 2>/dev/null || true
     wait "$CHILD_PID" 2>/dev/null || true
   fi
-  cleanup
+  CHILD_PID=""
   exit "$code"
 }
 
@@ -197,7 +208,10 @@ wget_fetch_https() {
       --tries=2 \
       -q -S \
       -O "$dest" \
-      -- "$cur_url" 2>"$hdr_file" || rc=$?
+      -- "$cur_url" < /dev/null 2>"$hdr_file" &
+    CHILD_PID=$!
+    wait "$CHILD_PID" || rc=$?
+    CHILD_PID=""
 
     local status=""
     status="$(LC_ALL=C awk '/^[[:space:]]*HTTP\/[0-9.]+[[:space:]]+[0-9][0-9][0-9]([[:space:]]|$)/ { s=$2 } END { print s }' < "$hdr_file" 2>/dev/null || true)"
@@ -236,13 +250,14 @@ wget_fetch_https() {
 }
 
 wget_resolve_latest_tag() {
-  local cur_url="${REPO_BASE}/latest"
-  local hdr_file="$WORK_DIR/wget.latest.headers"
-  local hop=0
+  local _out_var="$1"
+  local _cur_url="${REPO_BASE}/latest"
+  local _hdr_file="$WORK_DIR/wget.latest.headers"
+  local _hop=0
 
-  while [[ "$hop" -lt 10 ]]; do
-    rm -f -- "$hdr_file"
-    local rc=0
+  while [[ "$_hop" -lt 10 ]]; do
+    rm -f -- "$_hdr_file"
+    local _rc=0
     LC_ALL=C wget \
       --spider \
       --max-redirect=0 \
@@ -250,34 +265,37 @@ wget_resolve_latest_tag() {
       --timeout=30 \
       --tries=2 \
       -q -S \
-      -- "$cur_url" 2>"$hdr_file" || rc=$?
+      -- "$_cur_url" < /dev/null 2>"$_hdr_file" &
+    CHILD_PID=$!
+    wait "$CHILD_PID" || _rc=$?
+    CHILD_PID=""
 
-    local status=""
-    status="$(LC_ALL=C awk '/^[[:space:]]*HTTP\/[0-9.]+[[:space:]]+[0-9][0-9][0-9]([[:space:]]|$)/ { s=$2 } END { print s }' < "$hdr_file" 2>/dev/null || true)"
+    local _status=""
+    _status="$(LC_ALL=C awk '/^[[:space:]]*HTTP\/[0-9.]+[[:space:]]+[0-9][0-9][0-9]([[:space:]]|$)/ { s=$2 } END { print s }' < "$_hdr_file" 2>/dev/null || true)"
 
-    case "$status" in
+    case "$_status" in
       301|302|303|307|308)
-        local raw_loc=""
-        raw_loc="$(LC_ALL=C awk '/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/ { sub(/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/, ""); sub(/[[:space:]\r]+$/, ""); loc=$0 } END { print loc }' < "$hdr_file")"
-        [[ -n "$raw_loc" ]] || die "failed to resolve latest release redirect (missing Location header). No files were changed."
-        cur_url="$(resolve_https_redirect_url "$cur_url" "$raw_loc")"
-        if [[ "$cur_url" == */releases/tag/* ]]; then
-          rm -f -- "$hdr_file"
-          printf '%s' "${cur_url##*/releases/tag/}"
+        local _raw_loc=""
+        _raw_loc="$(LC_ALL=C awk '/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/ { sub(/^[[:space:]]*[Ll][Oo][Cc][Aa][Tt][Ii][Oo][Nn]:[[:space:]]*/, ""); sub(/[[:space:]\r]+$/, ""); loc=$0 } END { print loc }' < "$_hdr_file")"
+        [[ -n "$_raw_loc" ]] || die "failed to resolve latest release redirect (missing Location header). No files were changed."
+        _cur_url="$(resolve_https_redirect_url "$_cur_url" "$_raw_loc")"
+        if [[ "$_cur_url" == */releases/tag/* ]]; then
+          rm -f -- "$_hdr_file"
+          printf -v "$_out_var" '%s' "${_cur_url##*/releases/tag/}"
           return 0
         fi
-        hop=$((hop + 1))
+        _hop=$((_hop + 1))
         ;;
       *)
-        local err_line=""
-        err_line="$(sanitize_last_hdr_line "$hdr_file")"
-        rm -f -- "$hdr_file"
-        die "could not resolve latest release tag from ${REPO_BASE}/latest (wget exit $rc${status:+, HTTP $status}${err_line:+: $err_line}). Pass --version v0.1.2 or check your connection. No files were changed."
+        local _err_line=""
+        _err_line="$(sanitize_last_hdr_line "$_hdr_file")"
+        rm -f -- "$_hdr_file"
+        die "could not resolve latest release tag from ${REPO_BASE}/latest (wget exit $_rc${_status:+, HTTP $_status}${_err_line:+: $_err_line}). Pass --version v0.1.2 or check your connection. No files were changed."
         ;;
     esac
   done
 
-  rm -f -- "$hdr_file"
+  rm -f -- "$_hdr_file"
   die "too many redirects resolving ${REPO_BASE}/latest. No files were changed."
 }
 
@@ -301,7 +319,8 @@ fetch_https_file() {
       local ok=0
       while [[ "$attempt" -le 3 ]]; do
         rm -f -- "$dest" "$err_file"
-        if curl \
+        local snap_rc=0
+        curl \
           --proto '=https' \
           --proto-redir '=https' \
           --tlsv1.2 \
@@ -312,12 +331,21 @@ fetch_https_file() {
           --speed-limit 10240 \
           --speed-time 30 \
           "${extra[@]}" \
-          -- "$url" > "$dest" 2>"$err_file"; then
+          -- "$url" < /dev/null > "$dest" 2>"$err_file" &
+        CHILD_PID=$!
+        wait "$CHILD_PID" || snap_rc=$?
+        CHILD_PID=""
+        if [[ "$snap_rc" -eq 0 ]]; then
           ok=1
           break
         fi
         attempt=$((attempt + 1))
-        [[ "$attempt" -le 3 ]] && sleep 2
+        if [[ "$attempt" -le 3 ]]; then
+          sleep 2 < /dev/null &
+          CHILD_PID=$!
+          wait "$CHILD_PID" || true
+          CHILD_PID=""
+        fi
       done
       if [[ "$ok" -ne 1 ]]; then
         local err_msg=""
@@ -342,7 +370,7 @@ fetch_https_file() {
         --retry-connrefused \
         "${extra[@]}" \
         -o "$dest" \
-        -- "$url" 2>"$err_file" &
+        -- "$url" < /dev/null 2>"$err_file" &
       CHILD_PID=$!
       wait "$CHILD_PID" || dl_rc=$?
       CHILD_PID=""
@@ -367,12 +395,16 @@ fetch_https_file() {
 }
 
 resolve_latest_tag() {
-  local downloader="$1"
-  local tag=""
-  if [[ "$downloader" == "curl" || "$downloader" == "curl-snap" ]]; then
-    local err_file="$WORK_DIR/curl.latest.err"
-    local eff_url=""
-    if ! eff_url="$(curl \
+  local _downloader="$1"
+  local _out_var="$2"
+  local _tag=""
+  if [[ "$_downloader" == "curl" || "$_downloader" == "curl-snap" ]]; then
+    local _err_file="$WORK_DIR/curl.latest.err"
+    local _url_file="$WORK_DIR/curl.latest.url"
+    local _eff_url=""
+    local _rc=0
+    rm -f -- "$_url_file" "$_err_file"
+    curl \
       --proto '=https' \
       --proto-redir '=https' \
       --tlsv1.2 \
@@ -385,25 +417,30 @@ resolve_latest_tag() {
       --retry-connrefused \
       -o /dev/null \
       -w '%{url_effective}' \
-      -- "${REPO_BASE}/latest" 2>"$err_file")"; then
-      local err_msg=""
-      err_msg="$(sanitize_err_file "$err_file")"
-      rm -f -- "$err_file"
-      die "failed to resolve latest GitHub release (${err_msg:-curl error}). Pass --version v0.1.2 or check your network. No files were changed."
+      -- "${REPO_BASE}/latest" < /dev/null > "$_url_file" 2>"$_err_file" &
+    CHILD_PID=$!
+    wait "$CHILD_PID" || _rc=$?
+    CHILD_PID=""
+    if [[ "$_rc" -ne 0 ]]; then
+      local _err_msg=""
+      _err_msg="$(sanitize_err_file "$_err_file")"
+      rm -f -- "$_url_file" "$_err_file"
+      die "failed to resolve latest GitHub release (${_err_msg:-curl error}). Pass --version v0.1.2 or check your network. No files were changed."
     fi
-    rm -f -- "$err_file"
-    if [[ "$eff_url" != */releases/tag/* ]]; then
-      die "unexpected latest release redirect URL '$eff_url' (no published release found?). No files were changed."
+    _eff_url="$(<"$_url_file")"
+    rm -f -- "$_url_file" "$_err_file"
+    if [[ "$_eff_url" != */releases/tag/* ]]; then
+      die "unexpected latest release redirect URL '$_eff_url' (no published release found?). No files were changed."
     fi
-    tag="${eff_url##*/releases/tag/}"
-    tag="${tag%%[?#]*}"
+    _tag="${_eff_url##*/releases/tag/}"
+    _tag="${_tag%%[?#]*}"
   else
-    tag="$(wget_resolve_latest_tag)"
-    tag="${tag%%[?#]*}"
+    wget_resolve_latest_tag _tag
+    _tag="${_tag%%[?#]*}"
   fi
 
-  validate_semver_tag "$tag" || die "resolved latest release tag '$tag' is not a valid SemVer tag. No files were changed."
-  printf '%s' "$tag"
+  validate_semver_tag "$_tag" || die "resolved latest release tag '$_tag' is not a valid SemVer tag. No files were changed."
+  printf -v "$_out_var" '%s' "$_tag"
 }
 
 parse_sha256sums() {
@@ -792,7 +829,7 @@ main() {
       resolved_tag="$REQUESTED_VERSION"
     else
       info "resolving latest Omatainer release"
-      resolved_tag="$(resolve_latest_tag "$downloader")"
+      resolve_latest_tag "$downloader" resolved_tag
     fi
 
     local dl_base="${REPO_BASE}/download/${resolved_tag}"

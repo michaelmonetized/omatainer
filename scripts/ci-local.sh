@@ -217,6 +217,7 @@ cleanup() {
     return "$rc"
   fi
   CLEANUP_DONE=1
+  trap '' INT TERM HUP
   set +e
   safe_rm_dir "${TEST_TMPDIR:-}"
   safe_rm_dir "${CI_WORK:-}"
@@ -225,7 +226,8 @@ cleanup() {
 }
 on_signal() {
   local sig_rc="$1"
-  trap - INT TERM HUP
+  trap '' INT TERM HUP
+  set +e
   cleanup
   exit "$sig_rc"
 }
@@ -417,9 +419,17 @@ PY
 }
 
 _ci_startup_vals=()
-while IFS= read -r -d '' _ci_item; do
+exec {_ci_startup_fd}< <(validate_startup_dirs)
+_ci_startup_pid=$!
+while IFS= read -r -d '' _ci_item || [[ -n "$_ci_item" ]]; do
   _ci_startup_vals+=("$_ci_item")
-done < <(validate_startup_dirs)
+done <&"$_ci_startup_fd"
+exec {_ci_startup_fd}<&-
+_ci_startup_rc=0
+wait "$_ci_startup_pid" || _ci_startup_rc=$?
+if (( _ci_startup_rc != 0 )); then
+  exit "$_ci_startup_rc"
+fi
 if (( ${#_ci_startup_vals[@]} != 5 )); then
   exit 1
 fi
@@ -428,7 +438,7 @@ SCRIPT_DIR="${_ci_startup_vals[1]}"
 SCRIPT_REPO_DIR="${_ci_startup_vals[2]}"
 REPO_DIR="${_ci_startup_vals[3]}"
 tmp_canon="${_ci_startup_vals[4]}"
-unset _ci_startup_vals _ci_item
+unset _ci_startup_vals _ci_item _ci_startup_fd _ci_startup_pid _ci_startup_rc
 
 export _OMATAINER_CI_ACTIVE_REPO="$REPO_DIR"
 
@@ -517,7 +527,7 @@ detect_git_repo() {
     command -v git >/dev/null 2>&1 || die "Repository contains .git but git is not found on PATH"
     local git_top canon_top
     git_top="$(git rev-parse --show-toplevel)" || die "Failed to inspect git repository at $REPO_DIR"
-    if [[ "$git_top" == "$REPO_DIR" ]]; then
+    if [[ "$git_top" == "$REPO_DIR" && ! -L "$git_top" && -d "$git_top" ]]; then
       canon_top="$REPO_DIR"
     else
       canon_top="$(validate_dir_py dir "$git_top" "git toplevel")"
@@ -550,19 +560,22 @@ check_no_gitleaks_overrides() {
     && command -v git >/dev/null 2>&1; then
     local git_top canon_top
     if git_top="$(git rev-parse --show-toplevel 2>/dev/null)"; then
-      if [[ "$git_top" == "$REPO_DIR" ]]; then
+      if [[ "$git_top" == "$REPO_DIR" && ! -L "$git_top" && -d "$git_top" ]]; then
         canon_top="$REPO_DIR"
       else
         canon_top="$(validate_dir_py dir "$git_top" "git toplevel" 2>/dev/null || true)"
       fi
       if [[ "$canon_top" == "$REPO_DIR" ]]; then
+        local tracked_file="$CI_WORK/tracked-files.nul"
+        git ls-files -z > "$tracked_file" \
+          || die "git ls-files -z failed during gitleaks override check"
         local -a tracked_bad=()
         local rel=""
-        while IFS= read -r -d '' rel; do
+        while IFS= read -r -d '' rel || [[ -n "$rel" ]]; do
           case "/$rel/" in
             */.gitleaks.toml/*|*/.gitleaksignore/*) tracked_bad+=("$rel") ;;
           esac
-        done < <(git ls-files -z)
+        done < "$tracked_file"
         if (( ${#tracked_bad[@]} > 0 )); then
           printf 'ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n' >&2
           printf '  %s\n' "${tracked_bad[@]}" >&2

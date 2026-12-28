@@ -27,6 +27,7 @@ BACKUP_SEQ=0
 PLUGIN_BAK=""
 HYPR_BASELINE_ERRORS=""
 CHILD_PID=""
+CLEANUP_DONE=0
 STAGING_TEMPS=()
 
 usage() {
@@ -279,9 +280,11 @@ rollback() {
 
   local -a lines=()
   local line
-  while IFS= read -r line; do
-    lines+=("$line")
-  done < "$MANIFEST"
+  if [[ -f "$MANIFEST" ]]; then
+    while IFS= read -r line; do
+      lines+=("$line")
+    done < "$MANIFEST"
+  fi
 
   local i kind target bak tmp_restore
   for ((i = ${#lines[@]} - 1; i >= 0; i--)); do
@@ -316,6 +319,13 @@ rollback() {
 }
 
 cleanup_tx() {
+  local rc=$?
+  if (( CLEANUP_DONE == 1 )); then
+    return "$rc"
+  fi
+  CLEANUP_DONE=1
+  trap '' INT TERM HUP
+  set +e
   if [[ "$COMMITTED" -eq 0 ]]; then
     rollback
   elif [[ -n "$PLUGIN_BAK" && -d "$PLUGIN_BAK" ]]; then
@@ -329,11 +339,14 @@ cleanup_tx() {
   if [[ -n "$TX_DIR" && -d "$TX_DIR" ]]; then
     rm -rf -- "$TX_DIR" || true
   fi
+  return "$rc"
 }
 
 on_signal() {
   local code="$1"
-  if [[ -n "${CHILD_PID:-}" ]] && kill -0 "$CHILD_PID" 2>/dev/null; then
+  trap '' INT TERM HUP
+  set +e
+  if [[ -n "${CHILD_PID:-}" ]]; then
     kill -TERM "$CHILD_PID" 2>/dev/null || true
     wait "$CHILD_PID" 2>/dev/null || true
   fi
@@ -435,7 +448,12 @@ build_binary() {
         return 0
       fi
       info "building omatainer (release)"
-      cargo build --release --manifest-path "$ROOT/Cargo.toml"
+      local build_rc=0
+      cargo build --release --manifest-path "$ROOT/Cargo.toml" < /dev/null &
+      CHILD_PID=$!
+      wait "$CHILD_PID" || build_rc=$?
+      CHILD_PID=""
+      return "$build_rc"
       ;;
   esac
 }
@@ -569,6 +587,7 @@ install_plugin() {
     # Dot-prefixed backup so Quickshell PluginRegistry.qml ignores it during swap.
     PLUGIN_BAK="$(mktemp -d "$plugin_parent/.omatainer.bak.XXXXXX")"
     rmdir "$PLUGIN_BAK"
+    record_dir_swap "$PLUGIN" "$PLUGIN_BAK"
     mv -- "$PLUGIN" "$PLUGIN_BAK"
     if ! mv -- "$staged" "$PLUGIN"; then
       mv -- "$PLUGIN_BAK" "$PLUGIN" || true
@@ -576,10 +595,9 @@ install_plugin() {
       PLUGIN_BAK=""
       die "failed to swap Quickshell plugin directory"
     fi
-    record_dir_swap "$PLUGIN" "$PLUGIN_BAK"
   else
-    mv -- "$staged" "$PLUGIN"
     record_dir_new "$PLUGIN"
+    mv -- "$staged" "$PLUGIN"
   fi
 }
 

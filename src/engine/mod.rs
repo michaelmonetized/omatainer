@@ -9,7 +9,6 @@ use crate::engine::dsp::{
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -1021,27 +1020,44 @@ impl RtEngine {
                         .iter()
                         .any(|s| s.id == fx::FxId::Arp && s.on);
                     if arp {
-                        let mut chord: Vec<u8> = self.tracks[ti].clips[scene]
-                            .notes
-                            .iter()
-                            .filter(|n| {
-                                n.start.is_finite()
-                                    && n.len.is_finite()
-                                    && local >= n.start as f64
-                                    && local < (n.start + n.len) as f64
-                            })
-                            .map(|n| n.pitch)
-                            .collect();
-                        chord.sort_unstable();
-                        chord.dedup();
                         let step = (local * 4.0).floor() as i64;
                         let prev_step = (prev * 4.0).floor() as i64;
                         if step != prev_step {
                             if let Some(old) = self.tracks[ti].arp_note.take() {
                                 self.tracks[ti].poly.note_off(old);
                             }
-                            if !chord.is_empty() {
-                                let pitch = chord[step.rem_euclid(chord.len() as i64) as usize];
+                            let mut seen = [0u64; 4];
+                            let mut chord_len = 0usize;
+                            for n in &self.tracks[ti].clips[scene].notes {
+                                if n.start.is_finite()
+                                    && n.len.is_finite()
+                                    && local >= n.start as f64
+                                    && local < (n.start as f64) + (n.len as f64)
+                                {
+                                    let p = n.pitch as usize;
+                                    let word = p / 64;
+                                    let bit = 1u64 << (p % 64);
+                                    if (seen[word] & bit) == 0 {
+                                        seen[word] |= bit;
+                                        chord_len += 1;
+                                    }
+                                }
+                            }
+                            if chord_len > 0 {
+                                let mut target = step.rem_euclid(chord_len as i64) as usize;
+                                let mut pitch = 0u8;
+                                for (wi, &word) in seen.iter().enumerate() {
+                                    let ones = word.count_ones() as usize;
+                                    if target < ones {
+                                        let mut bits = word;
+                                        for _ in 0..target {
+                                            bits &= bits - 1;
+                                        }
+                                        pitch = (wi * 64 + bits.trailing_zeros() as usize) as u8;
+                                        break;
+                                    }
+                                    target -= ones;
+                                }
                                 if kind == 0 {
                                     self.trig_drum(ti, pitch, 1.0);
                                 } else {
@@ -2218,114 +2234,167 @@ fn splat(buf: &mut [f32], at: usize, samp: &Sample, vel: f32) {
     }
 }
 
+const MAX_BUILTIN_CACHE_ENTRIES: usize = 8;
+
+struct BoundedCache<K, V> {
+    entries: Mutex<Vec<(K, V)>>,
+    max_entries: usize,
+}
+
+impl<K: PartialEq, V: Clone> BoundedCache<K, V> {
+    fn new(max_entries: usize) -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            max_entries: max_entries.max(1),
+        }
+    }
+
+    fn get_or_insert_with<F>(&self, key: K, cacheable: bool, build: F) -> V
+    where
+        F: FnOnce() -> V,
+    {
+        if !cacheable {
+            return build();
+        }
+        {
+            let mut guard = self.entries.lock();
+            if let Some(idx) = guard.iter().position(|(k, _)| *k == key) {
+                guard[idx..].rotate_left(1);
+                return guard[guard.len() - 1].1.clone();
+            }
+        }
+        let built = build();
+        let mut dropped: Option<V> = None;
+        let result = {
+            let mut guard = self.entries.lock();
+            if let Some(idx) = guard.iter().position(|(k, _)| *k == key) {
+                guard[idx..].rotate_left(1);
+                dropped = Some(built);
+                guard[guard.len() - 1].1.clone()
+            } else {
+                if guard.len() >= self.max_entries {
+                    dropped = Some(guard.remove(0).1);
+                }
+                guard.push((key, built.clone()));
+                built
+            }
+        };
+        drop(dropped);
+        result
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.lock().len()
+    }
+}
+
 type StemPair = (Arc<Sample>, Arc<Sample>);
-type StemCache = Mutex<HashMap<(u32, u32), StemPair>>;
 type PadBanks = Vec<[Arc<Sample>; 16]>;
-type PadBanksCache = Mutex<HashMap<u32, PadBanks>>;
 type DrumKit = [Arc<Sample>; 6];
-type DrumKitCache = Mutex<HashMap<u32, DrumKit>>;
 
 fn demo_stems(sr: u32, bpm: f32) -> StemPair {
-    static CACHE: OnceLock<StemCache> = OnceLock::new();
-    let key = (sr, bpm.to_bits());
-    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock();
-    if let Some(pair) = guard.get(&key) {
-        return pair.clone();
-    }
-    let spb = sr as f64 * 60.0 / bpm.max(1.0) as f64;
-    let frames = (spb * 16.0) as usize;
-    let kit = build_kit(sr);
-    let mut drums = vec![0.0f32; frames * 2];
-    let mut harm = vec![0.0f32; frames * 2];
-    for b in 0..16 {
-        let t = b as f64;
-        splat(
-            &mut drums,
-            (t * spb) as usize,
-            &kit[0],
-            if b % 2 == 0 { 1.0 } else { 0.86 },
-        );
-        splat(&mut drums, (t * spb) as usize, &kit[2], 0.5);
-        splat(&mut drums, ((t + 0.5) * spb) as usize, &kit[2], 0.68);
-        if b % 4 == 1 || b % 4 == 3 {
-            splat(&mut drums, (t * spb) as usize, &kit[1], 0.95);
-        }
-    }
-    splat(&mut drums, (14.5 * spb) as usize, &kit[3], 0.8);
-    splat(&mut drums, (15.0 * spb) as usize, &kit[4], 0.55);
-
-    let bass = [
-        (0.0f32, 36u8, 0.7f32, 100u8),
-        (0.75, 36, 0.2, 80),
-        (1.5, 43, 0.45, 96),
-        (2.5, 41, 0.45, 90),
-        (3.0, 36, 0.4, 100),
-        (3.5, 38, 0.4, 86),
-    ];
-    let mut events: Vec<(usize, bool, u8, f32)> = Vec::new();
-    for bar in 0..4 {
-        for (st, pitch, len, vel) in bass {
-            let on = ((bar as f64 * 4.0 + st as f64) * spb) as usize;
-            let off = on + (len as f64 * spb) as usize;
-            events.push((on, true, pitch, vel as f32 / 127.0));
-            events.push((off.min(frames.saturating_sub(1)), false, pitch, 0.0));
-        }
-        let pad_on = (bar as f64 * 4.0 * spb) as usize;
-        events.push((pad_on, true, 48, 0.35));
-        events.push((pad_on, true, 55, 0.28));
-        events.push((
-            (((bar as f64 * 4.0 + 3.9) * spb) as usize).min(frames.saturating_sub(1)),
-            false,
-            48,
-            0.0,
-        ));
-        events.push((
-            (((bar as f64 * 4.0 + 3.9) * spb) as usize).min(frames.saturating_sub(1)),
-            false,
-            55,
-            0.0,
-        ));
-    }
-    events.sort_by_key(|e| e.0);
-    let mut bass_poly = Poly::new(sr as f32, 0, 8);
-    let mut pad_poly = Poly::new(sr as f32, 2, 4);
-    let mut ei = 0;
-    for i in 0..frames {
-        while ei < events.len() && events[ei].0 == i {
-            let (_f, on, pitch, vel) = events[ei];
-            if on {
-                if pitch < 45 {
-                    bass_poly.note_on(pitch, vel);
-                } else {
-                    pad_poly.note_on(pitch, vel);
+    static CACHE: OnceLock<BoundedCache<(u32, u32), StemPair>> = OnceLock::new();
+    let eff_sr = sr.min(384_000);
+    let eff_bpm = safe_bpm(bpm);
+    let cacheable = (1..=384_000).contains(&sr) && bpm.is_finite() && (40.0..=240.0).contains(&bpm);
+    let key = (eff_sr, eff_bpm.to_bits());
+    CACHE
+        .get_or_init(|| BoundedCache::new(MAX_BUILTIN_CACHE_ENTRIES))
+        .get_or_insert_with(key, cacheable, || {
+            let spb = eff_sr as f64 * 60.0 / eff_bpm as f64;
+            let frames = (spb * 16.0) as usize;
+            let kit = build_kit(sr);
+            let mut drums = vec![0.0f32; frames * 2];
+            let mut harm = vec![0.0f32; frames * 2];
+            for b in 0..16 {
+                let t = b as f64;
+                splat(
+                    &mut drums,
+                    (t * spb) as usize,
+                    &kit[0],
+                    if b % 2 == 0 { 1.0 } else { 0.86 },
+                );
+                splat(&mut drums, (t * spb) as usize, &kit[2], 0.5);
+                splat(&mut drums, ((t + 0.5) * spb) as usize, &kit[2], 0.68);
+                if b % 4 == 1 || b % 4 == 3 {
+                    splat(&mut drums, (t * spb) as usize, &kit[1], 0.95);
                 }
-            } else if pitch < 45 {
-                bass_poly.note_off(pitch);
-            } else {
-                pad_poly.note_off(pitch);
             }
-            ei += 1;
-        }
-        let s = bass_poly.tick(sr as f32) * 1.1 + pad_poly.tick(sr as f32) * 0.7;
-        harm[i * 2] += s;
-        harm[i * 2 + 1] += s;
-    }
+            splat(&mut drums, (14.5 * spb) as usize, &kit[3], 0.8);
+            splat(&mut drums, (15.0 * spb) as usize, &kit[4], 0.55);
 
-    let mk = |name: &str, data: Vec<f32>| {
-        let peaks = Arc::new(peaks_3band(&data, 2, 2048));
-        Arc::new(Sample {
-            name: name.into(),
-            sr,
-            ch: 2,
-            bpm,
-            peaks,
-            path: format!("builtin:{name}"),
-            data,
+            let bass = [
+                (0.0f32, 36u8, 0.7f32, 100u8),
+                (0.75, 36, 0.2, 80),
+                (1.5, 43, 0.45, 96),
+                (2.5, 41, 0.45, 90),
+                (3.0, 36, 0.4, 100),
+                (3.5, 38, 0.4, 86),
+            ];
+            let mut events: Vec<(usize, bool, u8, f32)> = Vec::new();
+            for bar in 0..4 {
+                for (st, pitch, len, vel) in bass {
+                    let on = ((bar as f64 * 4.0 + st as f64) * spb) as usize;
+                    let off = on + (len as f64 * spb) as usize;
+                    events.push((on, true, pitch, vel as f32 / 127.0));
+                    events.push((off.min(frames.saturating_sub(1)), false, pitch, 0.0));
+                }
+                let pad_on = (bar as f64 * 4.0 * spb) as usize;
+                events.push((pad_on, true, 48, 0.35));
+                events.push((pad_on, true, 55, 0.28));
+                events.push((
+                    (((bar as f64 * 4.0 + 3.9) * spb) as usize).min(frames.saturating_sub(1)),
+                    false,
+                    48,
+                    0.0,
+                ));
+                events.push((
+                    (((bar as f64 * 4.0 + 3.9) * spb) as usize).min(frames.saturating_sub(1)),
+                    false,
+                    55,
+                    0.0,
+                ));
+            }
+            events.sort_by_key(|e| e.0);
+            let mut bass_poly = Poly::new(eff_sr as f32, 0, 8);
+            let mut pad_poly = Poly::new(eff_sr as f32, 2, 4);
+            let mut ei = 0;
+            for i in 0..frames {
+                while ei < events.len() && events[ei].0 == i {
+                    let (_f, on, pitch, vel) = events[ei];
+                    if on {
+                        if pitch < 45 {
+                            bass_poly.note_on(pitch, vel);
+                        } else {
+                            pad_poly.note_on(pitch, vel);
+                        }
+                    } else if pitch < 45 {
+                        bass_poly.note_off(pitch);
+                    } else {
+                        pad_poly.note_off(pitch);
+                    }
+                    ei += 1;
+                }
+                let s = bass_poly.tick(eff_sr as f32) * 1.1 + pad_poly.tick(eff_sr as f32) * 0.7;
+                harm[i * 2] += s;
+                harm[i * 2 + 1] += s;
+            }
+
+            let mk = |name: &str, data: Vec<f32>| {
+                let peaks = Arc::new(peaks_3band(&data, 2, 2048));
+                Arc::new(Sample {
+                    name: name.into(),
+                    sr: eff_sr,
+                    ch: 2,
+                    bpm: eff_bpm,
+                    peaks,
+                    path: format!("builtin:{name}"),
+                    data,
+                })
+            };
+            (mk("Drums (session)", drums), mk("Harmony (session)", harm))
         })
-    };
-    let pair = (mk("Drums (session)", drums), mk("Harmony (session)", harm));
-    guard.insert(key, pair.clone());
-    pair
 }
 
 fn mk_samp(name: &str, sr: u32, data: Vec<f32>) -> Arc<Sample> {
@@ -2342,61 +2411,64 @@ fn mk_samp(name: &str, sr: u32, data: Vec<f32>) -> Arc<Sample> {
 }
 
 fn build_pad_banks(sr: u32) -> PadBanks {
-    static CACHE: OnceLock<PadBanksCache> = OnceLock::new();
-    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock();
-    if let Some(banks) = guard.get(&sr) {
-        return banks.clone();
-    }
-    let kit_kinds = [0u8, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3];
-    let kit_pitch = [
-        1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.84, 1.12, 1.26, 0.9, 0.75, 1.2, 0.7, 1.35, 1.5, 0.62,
-    ];
-    let perc_kinds = [5u8, 5, 3, 3, 2, 4, 5, 2, 3, 4, 5, 2, 4, 3, 5, 2];
-    let perc_pitch = [
-        0.7, 0.85, 1.0, 1.2, 1.4, 0.8, 1.1, 1.6, 0.65, 0.95, 1.3, 1.8, 0.55, 1.15, 0.78, 1.45,
-    ];
-    let hit_kinds = [4u8, 3, 1, 0, 4, 3, 1, 5, 4, 0, 3, 1, 4, 5, 0, 2];
-    let hit_pitch = [
-        0.5, 0.7, 0.9, 0.6, 0.8, 1.1, 1.3, 0.75, 0.45, 1.0, 1.25, 0.85, 0.55, 1.4, 0.95, 1.7,
-    ];
-    let raw_drums: [Vec<f32>; 6] = std::array::from_fn(|k| synth_drum(k as u8, sr));
-    let mk_bank = |kinds: [u8; 16], pitch: [f32; 16], prefix: &str| {
-        std::array::from_fn(|i| {
-            let data = resample_mono(&raw_drums[kinds[i] as usize], pitch[i]);
-            mk_samp(&format!("{prefix}-{i}"), sr, data)
+    static CACHE: OnceLock<BoundedCache<u32, PadBanks>> = OnceLock::new();
+    let eff_sr = sr.min(384_000);
+    let cacheable = (1..=384_000).contains(&sr);
+    CACHE
+        .get_or_init(|| BoundedCache::new(MAX_BUILTIN_CACHE_ENTRIES))
+        .get_or_insert_with(eff_sr, cacheable, || {
+            let kit_kinds = [0u8, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3];
+            let kit_pitch = [
+                1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.84, 1.12, 1.26, 0.9, 0.75, 1.2, 0.7, 1.35, 1.5,
+                0.62,
+            ];
+            let perc_kinds = [5u8, 5, 3, 3, 2, 4, 5, 2, 3, 4, 5, 2, 4, 3, 5, 2];
+            let perc_pitch = [
+                0.7, 0.85, 1.0, 1.2, 1.4, 0.8, 1.1, 1.6, 0.65, 0.95, 1.3, 1.8, 0.55, 1.15, 0.78,
+                1.45,
+            ];
+            let hit_kinds = [4u8, 3, 1, 0, 4, 3, 1, 5, 4, 0, 3, 1, 4, 5, 0, 2];
+            let hit_pitch = [
+                0.5, 0.7, 0.9, 0.6, 0.8, 1.1, 1.3, 0.75, 0.45, 1.0, 1.25, 0.85, 0.55, 1.4, 0.95,
+                1.7,
+            ];
+            let kit = build_kit(sr);
+            let mk_bank = |kinds: [u8; 16], pitch: [f32; 16], prefix: &str| {
+                std::array::from_fn(|i| {
+                    let data = resample_mono(&kit[kinds[i] as usize].data, pitch[i]);
+                    mk_samp(&format!("{prefix}-{i}"), eff_sr, data)
+                })
+            };
+            vec![
+                mk_bank(kit_kinds, kit_pitch, "kit"),
+                mk_bank(perc_kinds, perc_pitch, "perc"),
+                mk_bank(hit_kinds, hit_pitch, "hit"),
+            ]
         })
-    };
-    let banks = vec![
-        mk_bank(kit_kinds, kit_pitch, "kit"),
-        mk_bank(perc_kinds, perc_pitch, "perc"),
-        mk_bank(hit_kinds, hit_pitch, "hit"),
-    ];
-    guard.insert(sr, banks.clone());
-    banks
 }
 
 fn build_kit(sr: u32) -> DrumKit {
-    static CACHE: OnceLock<DrumKitCache> = OnceLock::new();
-    let mut guard = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock();
-    if let Some(kit) = guard.get(&sr) {
-        return kit.clone();
-    }
-    let names = ["Kick", "Snare", "Hat", "Clap", "OpenHat", "Tom"];
-    let kit: [Arc<Sample>; 6] = std::array::from_fn(|i| {
-        let data = synth_drum(i as u8, sr);
-        let peaks = Arc::new(peaks_3band(&data, 1, 128));
-        Arc::new(Sample {
-            name: names[i].into(),
-            sr,
-            ch: 1,
-            bpm: detect_bpm(&data, 1, sr),
-            peaks,
-            path: format!("builtin:{names}", names = names[i]),
-            data,
+    static CACHE: OnceLock<BoundedCache<u32, DrumKit>> = OnceLock::new();
+    let eff_sr = sr.min(384_000);
+    let cacheable = (1..=384_000).contains(&sr);
+    CACHE
+        .get_or_init(|| BoundedCache::new(MAX_BUILTIN_CACHE_ENTRIES))
+        .get_or_insert_with(eff_sr, cacheable, || {
+            let names = ["Kick", "Snare", "Hat", "Clap", "OpenHat", "Tom"];
+            std::array::from_fn(|i| {
+                let data = synth_drum(i as u8, eff_sr);
+                let peaks = Arc::new(peaks_3band(&data, 1, 128));
+                Arc::new(Sample {
+                    name: names[i].into(),
+                    sr: eff_sr,
+                    ch: 1,
+                    bpm: detect_bpm(&data, 1, eff_sr),
+                    peaks,
+                    path: format!("builtin:{names}", names = names[i]),
+                    data,
+                })
+            })
         })
-    });
-    guard.insert(sr, kit.clone());
-    kit
 }
 
 pub struct Engine {
@@ -3108,5 +3180,191 @@ mod tests {
             assert_eq!(frame[2], 0.0);
             assert_eq!(frame[3], 0.0);
         }
+    }
+
+    #[test]
+    fn bounded_cache_evicts_lru_and_converges_under_concurrent_misses() {
+        let cache = Arc::new(BoundedCache::<u32, Arc<u32>>::new(3));
+        let v1 = cache.get_or_insert_with(1, true, || Arc::new(10));
+        let v2 = cache.get_or_insert_with(2, true, || Arc::new(20));
+        let _v3 = cache.get_or_insert_with(3, true, || Arc::new(30));
+        assert_eq!(cache.len(), 3);
+
+        // Touch key 1 so key 2 becomes LRU; inserting key 4 must evict key 2, keeping key 1.
+        let v1_hit = cache.get_or_insert_with(1, true, || panic!("expected cache hit for key 1"));
+        assert!(Arc::ptr_eq(&v1, &v1_hit));
+        let _v4 = cache.get_or_insert_with(4, true, || Arc::new(40));
+        assert_eq!(cache.len(), 3);
+        let v1_still =
+            cache.get_or_insert_with(1, true, || panic!("key 1 should survive LRU eviction"));
+        assert!(Arc::ptr_eq(&v1, &v1_still));
+        let v2_rebuilt = cache.get_or_insert_with(2, true, || Arc::new(20));
+        assert!(!Arc::ptr_eq(&v2, &v2_rebuilt));
+
+        // Uncacheable lookup must never alias an already-cached key or mutate capacity.
+        let uncached = cache.get_or_insert_with(1, false, || Arc::new(99));
+        assert_eq!(*uncached, 99);
+        assert!(!Arc::ptr_eq(&v1, &uncached));
+        assert_eq!(cache.len(), 3);
+
+        // Concurrent cache misses on the same key must converge on a single Arc instance.
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&cache);
+            let b = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                c.get_or_insert_with(42, true, || {
+                    b.wait();
+                    Arc::new(420)
+                })
+            }));
+        }
+        let results: Vec<Arc<u32>> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        for other in &results[1..] {
+            assert!(
+                Arc::ptr_eq(&results[0], other),
+                "concurrent cache misses must converge on one Arc"
+            );
+        }
+    }
+
+    #[test]
+    fn builtin_caches_reuse_immutable_arcs_and_guard_degenerate_inputs() {
+        // Use <= 2 fresh valid low-sr keys so global caches stay well below MAX_BUILTIN_CACHE_ENTRIES.
+        let (a1, b1) = demo_stems(16_000, 124.0);
+        let (a2, b2) = demo_stems(16_000, 124.0);
+        assert!(Arc::ptr_eq(&a1, &a2) && Arc::ptr_eq(&b1, &b2));
+        assert_eq!(a1.sr, 16_000);
+        assert_eq!(a1.bpm, 124.0);
+
+        let (a_other, _) = demo_stems(16_000, 128.0);
+        assert!(!Arc::ptr_eq(&a1, &a_other));
+        assert_eq!(a_other.bpm, 128.0);
+
+        let k1 = build_kit(16_000);
+        let k2 = build_kit(16_000);
+        assert!(Arc::ptr_eq(&k1[0], &k2[0]));
+        assert_eq!(k1[0].sr, 16_000);
+
+        let p1 = build_pad_banks(16_000);
+        let p2 = build_pad_banks(16_000);
+        assert!(Arc::ptr_eq(&p1[0][0], &p2[0][0]));
+        assert_eq!(p1[0][0].sr, 16_000);
+
+        // Degenerate sample rates & BPMs must stay finite, avoid OOM, and never enter/alias cache.
+        let (z_a, z_b) = demo_stems(0, 124.0);
+        assert_eq!(z_a.sr, 0);
+        assert!(z_a.data.is_empty() && z_b.data.is_empty());
+        assert!(build_kit(0).iter().all(|s| s.data.is_empty() && s.sr == 0));
+        assert!(build_pad_banks(0)
+            .iter()
+            .flatten()
+            .all(|s| s.data.is_empty() && s.sr == 0));
+
+        let valid_max_kit = build_kit(384_000);
+        let over_kit_1 = build_kit(u32::MAX);
+        let over_kit_2 = build_kit(u32::MAX);
+        assert_eq!(over_kit_1[0].sr, 384_000);
+        assert!(!Arc::ptr_eq(&over_kit_1[0], &valid_max_kit[0]));
+        assert!(!Arc::ptr_eq(&over_kit_1[0], &over_kit_2[0]));
+
+        let over_pads_1 = build_pad_banks(u32::MAX);
+        let over_pads_2 = build_pad_banks(u32::MAX);
+        assert_eq!(over_pads_1[0][0].sr, 384_000);
+        assert!(!Arc::ptr_eq(&over_pads_1[0][0], &over_pads_2[0][0]));
+
+        for bad_bpm in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            0.0,
+            -0.0,
+            0.5,
+            300.0,
+        ] {
+            let (s1, h1) = demo_stems(8_000, bad_bpm);
+            let (s2, _) = demo_stems(8_000, bad_bpm);
+            assert!(
+                !Arc::ptr_eq(&s1, &s2),
+                "degenerate bpm {bad_bpm} was cached"
+            );
+            assert!(s1.bpm.is_finite() && (40.0..=240.0).contains(&s1.bpm));
+            assert!(s1.data.iter().all(|v| v.is_finite()));
+            assert!(h1.data.iter().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn zero_clone_audio_thread_arp_and_drum_parity() {
+        fn render_session() -> (Vec<f32>, Vec<u8>) {
+            let mut rt = engine();
+            // Exercise Arp with duplicate pitches, >127 pitch, and non-finite note timing.
+            rt.tracks[2].fx.slots.push(fx::FxSlot::new(fx::FxId::Arp));
+            rt.tracks[2].clips[0].notes = vec![
+                MidiNote {
+                    pitch: 200,
+                    start: 0.0,
+                    len: 4.0,
+                    vel: 100,
+                },
+                MidiNote {
+                    pitch: 60,
+                    start: 0.0,
+                    len: 4.0,
+                    vel: 100,
+                },
+                MidiNote {
+                    pitch: 60,
+                    start: 0.0,
+                    len: 4.0,
+                    vel: 100,
+                },
+                MidiNote {
+                    pitch: 67,
+                    start: 0.0,
+                    len: 4.0,
+                    vel: 100,
+                },
+                MidiNote {
+                    pitch: 72,
+                    start: f32::NAN,
+                    len: 1.0,
+                    vel: 100,
+                },
+            ];
+            rt.apply(Command::LaunchScene { scene: 0 });
+            rt.playing = true;
+            let sixteenth = (rt.sr as f64 * 60.0 / rt.bpm as f64 / 4.0) as usize;
+            let mut out = Vec::new();
+            let mut arp_seq = Vec::new();
+            for _ in 0..4 {
+                let mut block = vec![0.0f32; sixteenth.max(64) * 2];
+                rt.process(&mut block);
+                out.extend_from_slice(&block);
+                if let Some(n) = rt.tracks[2].arp_note {
+                    arp_seq.push(n);
+                }
+            }
+            // Verify set_sample_rate + LoadBuiltin keeps rendering finite audio cleanly.
+            rt.set_sample_rate(44_100);
+            rt.apply(Command::LoadBuiltin { deck: 0, stem: 0 });
+            rt.apply(Command::DeckPlay { deck: 0 });
+            let mut tail = vec![0.0f32; 1024];
+            rt.process(&mut tail);
+            assert!(tail.iter().all(|s| s.is_finite()));
+            out.extend_from_slice(&tail);
+            (out, arp_seq)
+        }
+
+        let (buf1, seq1) = render_session();
+        let (buf2, seq2) = render_session();
+        assert_eq!(buf1, buf2, "repeated sessions must render identical audio");
+        assert_eq!(seq1, seq2);
+        assert!(buf1.iter().all(|s| s.is_finite()));
+        assert!(
+            seq1.contains(&60) && seq1.contains(&67) && seq1.contains(&200),
+            "arp bitset must step deduplicated sorted pitches including >127: {seq1:?}"
+        );
     }
 }

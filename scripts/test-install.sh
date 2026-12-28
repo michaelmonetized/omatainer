@@ -14,24 +14,112 @@ SANDBOX_ROOT="$(mktemp -d)"
 export TMPDIR="$SANDBOX_ROOT/tmp"
 mkdir -p "$TMPDIR"
 PIDS_TO_REAP=()
+declare -a _MT_ACTIVE=()
 DISK_WORK=""
+CLEANUP_DONE=0
+
+_kill_tree() {
+  local parent="$1"
+  local proc_dir="" cpid="" line="" rest="" _st="" _ppid="" _rest=""
+  for proc_dir in /proc/[0-9]*; do
+    [[ -r "$proc_dir/stat" ]] || continue
+    IFS= read -r line < "$proc_dir/stat" 2>/dev/null || continue
+    rest="${line##*') '}"
+    read -r _st _ppid _rest <<< "$rest"
+    if [[ "$_ppid" == "$parent" ]]; then
+      cpid="${proc_dir#/proc/}"
+      _kill_tree "$cpid"
+      kill -TERM "$cpid" 2>/dev/null || true
+    fi
+  done
+}
+
+untrack_pid() {
+  local target="$1"
+  local -a kept=()
+  local p=""
+  for p in "${PIDS_TO_REAP[@]:-}"; do
+    if [[ -n "$p" && "$p" != "$target" ]]; then
+      kept+=("$p")
+    fi
+  done
+  PIDS_TO_REAP=("${kept[@]}")
+}
+
+safe_rm_dir() {
+  local d="$1"
+  if [[ -n "$d" && "$d" == /* && "$d" != "/" && ! -L "$d" && -d "$d" ]]; then
+    find "$d" -type d ! -perm -u+rwx -exec chmod u+rwx -- {} \; 2>/dev/null || true
+    rm -rf -- "$d"
+  fi
+}
 
 cleanup() {
-  local pid
-  for pid in "${PIDS_TO_REAP[@]:-}"; do
+  local rc=$?
+  if (( CLEANUP_DONE == 1 )); then
+    return "$rc"
+  fi
+  CLEANUP_DONE=1
+  trap '' INT TERM HUP
+  set +e
+  local pid=""
+  for pid in "${_MT_ACTIVE[@]:-}" "${PIDS_TO_REAP[@]:-}"; do
     [[ -n "$pid" ]] || continue
+    _kill_tree "$pid"
     kill -TERM "$pid" 2>/dev/null || true
+  done
+  for pid in "${_MT_ACTIVE[@]:-}" "${PIDS_TO_REAP[@]:-}"; do
+    [[ -n "$pid" ]] || continue
     wait "$pid" 2>/dev/null || true
   done
-  if [[ -n "$DISK_WORK" && "$DISK_WORK" != "/" && -d "$DISK_WORK" ]]; then
-    rm -rf -- "$DISK_WORK"
-  fi
-  rm -rf -- "$SANDBOX_ROOT"
+  _MT_ACTIVE=()
+  PIDS_TO_REAP=()
+  safe_rm_dir "${DISK_WORK:-}"
+  safe_rm_dir "${SANDBOX_ROOT:-}"
+  return "$rc"
 }
+
+on_signal() {
+  local sig_rc="$1"
+  trap '' INT TERM HUP
+  set +e
+  cleanup
+  exit "$sig_rc"
+}
+
 trap cleanup EXIT
+trap 'on_signal 130' INT
+trap 'on_signal 143' TERM
+trap 'on_signal 129' HUP
 
 pass() { echo "PASS: $1"; }
 fail() { echo "FAIL: $1" >&2; exit 1; }
+
+INSTALL_TEST_JOBS="${INSTALL_TEST_JOBS:-}"
+if [[ -z "$INSTALL_TEST_JOBS" ]]; then
+  _cpus="$(nproc 2>/dev/null || echo 4)"
+  if [[ "$_cpus" =~ ^[1-9][0-9]*$ ]]; then
+    INSTALL_TEST_JOBS="$_cpus"
+  else
+    INSTALL_TEST_JOBS=4
+  fi
+  _total_mb=0
+  _avail_mb=0
+  if [[ -r /proc/meminfo ]]; then
+    _total_mb="$(awk '$1 == "MemTotal:" { printf "%d\n", int($2 / 1024); exit }' /proc/meminfo)"
+    _avail_mb="$(awk '$1 == "MemAvailable:" { printf "%d\n", int($2 / 1024); exit }' /proc/meminfo)"
+  fi
+  if [[ "$_total_mb" =~ ^[0-9]+$ ]] && (( _total_mb > 0 && _total_mb < 8192 )); then
+    if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb > 0 && _avail_mb < 1536 )); then
+      if (( INSTALL_TEST_JOBS > 2 )); then INSTALL_TEST_JOBS=2; fi
+    else
+      if (( INSTALL_TEST_JOBS > 3 )); then INSTALL_TEST_JOBS=3; fi
+    fi
+  else
+    if (( INSTALL_TEST_JOBS > 6 )); then INSTALL_TEST_JOBS=6; fi
+  fi
+fi
+[[ "$INSTALL_TEST_JOBS" =~ ^[1-9][0-9]*$ ]] || fail "INSTALL_TEST_JOBS must be a positive integer (got '$INSTALL_TEST_JOBS')"
 
 assert_no_leftovers() {
   local home="$1"
@@ -157,6 +245,9 @@ make_allowlist_bin() {
     p=""
     for sdir in "${search_dirs[@]}"; do
       [[ -n "$sdir" && -x "$sdir/$cmd" && ! -d "$sdir/$cmd" ]] || continue
+      case "$sdir" in
+        */mise/shims|*/.asdf/shims) continue ;;
+      esac
       resolved="$(readlink -f -- "$sdir/$cmd" 2>/dev/null || true)"
       [[ -n "$resolved" && -x "$resolved" ]] || continue
       case "$(basename -- "$resolved")" in
@@ -168,30 +259,36 @@ make_allowlist_bin() {
     if [[ -z "$p" ]]; then
       p="$(command -v "$cmd" 2>/dev/null || true)"
     fi
-    [[ -n "$p" ]] && ln -sf "$p" "$dir/$cmd"
+    if [[ -n "$p" ]]; then
+      ln -sf "$p" "$dir/$cmd"
+    fi
   done
 }
 
 # Ensure a clean non-shim python3 is available ahead of version-manager shims
 # so sandboxed tests with temporary HOME directories never hit shim trust errors.
 _ensure_real_python3_path() {
-  local cur="" res="" sdir=""
+  local cur="" res="" sdir="" is_shim=0
   cur="$(command -v python3 2>/dev/null || true)"
   [[ -n "$cur" ]] || return 0
+  case "$cur" in
+    */mise/shims/*|*/.asdf/shims/*) is_shim=1 ;;
+  esac
   res="$(readlink -f -- "$cur" 2>/dev/null || true)"
   case "$(basename -- "${res:-}")" in
-    mise|asdf|shim)
-      local py_bin="$SANDBOX_ROOT/real_py_bin"
-      mkdir -p "$py_bin"
-      for sdir in /usr/local/bin /usr/bin /bin; do
-        if [[ -x "$sdir/python3" && ! -d "$sdir/python3" ]]; then
-          ln -sf "$sdir/python3" "$py_bin/python3"
-          export PATH="$py_bin:$PATH"
-          return 0
-        fi
-      done
-      ;;
+    mise|asdf|shim) is_shim=1 ;;
   esac
+  if (( is_shim == 1 )); then
+    local py_bin="$SANDBOX_ROOT/real_py_bin"
+    mkdir -p "$py_bin"
+    for sdir in /usr/local/bin /usr/bin /bin; do
+      if [[ -x "$sdir/python3" && ! -d "$sdir/python3" ]]; then
+        ln -sf "$sdir/python3" "$py_bin/python3"
+        export PATH="$py_bin:$PATH"
+        return 0
+      fi
+    done
+  fi
 }
 _ensure_real_python3_path
 
@@ -311,6 +408,7 @@ grep -Fq "upgraded omatainer 0.1.2" <<< "$up_out" || fail "upgrade summary not r
 kill -0 "$sleep_pid" 2>/dev/null || fail "running ELF process died during atomic replacement"
 kill -TERM "$sleep_pid" 2>/dev/null || true
 wait "$sleep_pid" 2>/dev/null || true
+untrack_pid "$sleep_pid"
 pass "running ELF binary atomic replacement (inode swapped, PID survived, upgrade summary)"
 
 # 6. Full Omarchy install + idempotency + JSONC/Lua comments + o.rebind + runtime HOME hook
@@ -542,13 +640,145 @@ for _ in $(seq 1 100); do
 done
 [[ -f "$READY_FILE" ]] || fail "interruption test never reached hyprctl reload"
 kill -TERM "$inst_pid" 2>/dev/null || true
-if wait "$inst_pid"; then
-  fail "interrupted install should exit non-zero"
-fi
+inst_rc=0
+wait "$inst_pid" || inst_rc=$?
+untrack_pid "$inst_pid"
+[[ "$inst_rc" -eq 143 ]] || fail "interrupted install should exit 143, got $inst_rc"
 after_int="$(cd "$H_INT" && find . -type f -exec sha256sum {} + | sort)"
 [[ "$before_int" == "$after_int" ]] || fail "interruption rollback did not restore pre-existing files"
 assert_no_leftovers "$H_INT"
-pass "signal interruption rollback + zero leftover temp files"
+
+# 12b. Double-SIGTERM during signal-triggered rollback still completes rollback cleanly (exit 143)
+H_INT2="$SANDBOX_ROOT/home_int2"
+seed_omarchy_home "$H_INT2"
+STUB_INT2="$SANDBOX_ROOT/stub_int2"
+READY_FILE2="$SANDBOX_ROOT/int2_ready"
+RB_READY2="$SANDBOX_ROOT/int2_rb_ready"
+mkdir -p "$STUB_INT2"
+cp "$STUB_OK/omarchy" "$STUB_INT2/omarchy"
+cat > "$STUB_INT2/hyprctl" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  version) exit 0 ;;
+  configerrors) echo "ok"; exit 0 ;;
+  reload)
+    if [[ ! -f "$READY_FILE" ]]; then
+      : > "$READY_FILE"
+      exec sleep 5
+    fi
+    : > "$RB_READY"
+    sleep 0.35
+    exit 0
+    ;;
+esac
+EOF
+chmod +x "$STUB_INT2/hyprctl"
+before_int2="$(cd "$H_INT2" && find . -type f -exec sha256sum {} + | sort)"
+READY_FILE="$READY_FILE2" RB_READY="$RB_READY2" HOME="$H_INT2" XDG_CONFIG_HOME="$H_INT2/.config" XDG_DATA_HOME="$H_INT2/.local/share" \
+  HYPRLAND_INSTANCE_SIGNATURE="test" PATH="$STUB_INT2:$PATH" \
+  "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >/dev/null 2>&1 &
+inst2_pid=$!
+PIDS_TO_REAP+=("$inst2_pid")
+for _ in $(seq 1 100); do
+  [[ -f "$READY_FILE2" ]] && break
+  sleep 0.05
+done
+[[ -f "$READY_FILE2" ]] || fail "double-SIGTERM test never reached hyprctl reload"
+kill -TERM "$inst2_pid" 2>/dev/null || true
+for _ in $(seq 1 100); do
+  [[ -f "$RB_READY2" ]] && break
+  sleep 0.02
+done
+[[ -f "$RB_READY2" ]] || fail "double-SIGTERM test never entered rollback hyprctl reload"
+kill -TERM "$inst2_pid" 2>/dev/null || true
+inst2_rc=0
+wait "$inst2_pid" || inst2_rc=$?
+untrack_pid "$inst2_pid"
+[[ "$inst2_rc" -eq 143 ]] || fail "double-SIGTERM install should exit 143, got $inst2_rc"
+after_int2="$(cd "$H_INT2" && find . -type f -exec sha256sum {} + | sort)"
+[[ "$before_int2" == "$after_int2" ]] || fail "double-SIGTERM aborted rollback mid-flight"
+assert_no_leftovers "$H_INT2"
+
+# 12c. SIGTERM arriving during normal-failure rollback still completes rollback cleanly (exit 1)
+H_INT3="$SANDBOX_ROOT/home_int3"
+seed_omarchy_home "$H_INT3"
+STUB_INT3="$SANDBOX_ROOT/stub_int3"
+FAIL_ONCE3="$SANDBOX_ROOT/int3_failed"
+RB_READY3="$SANDBOX_ROOT/int3_rb_ready"
+mkdir -p "$STUB_INT3"
+cp "$STUB_OK/omarchy" "$STUB_INT3/omarchy"
+cat > "$STUB_INT3/hyprctl" <<'EOF'
+#!/usr/bin/env bash
+case "${1:-}" in
+  version) exit 0 ;;
+  configerrors) echo "ok"; exit 0 ;;
+  reload)
+    if [[ ! -f "$FAIL_ONCE" ]]; then
+      : > "$FAIL_ONCE"
+      exit 1
+    fi
+    : > "$RB_READY"
+    sleep 0.35
+    exit 0
+    ;;
+esac
+EOF
+chmod +x "$STUB_INT3/hyprctl"
+before_int3="$(cd "$H_INT3" && find . -type f -exec sha256sum {} + | sort)"
+FAIL_ONCE="$FAIL_ONCE3" RB_READY="$RB_READY3" HOME="$H_INT3" XDG_CONFIG_HOME="$H_INT3/.config" XDG_DATA_HOME="$H_INT3/.local/share" \
+  HYPRLAND_INSTANCE_SIGNATURE="test" PATH="$STUB_INT3:$PATH" \
+  "$FAKE_REPO/scripts/install-omarchy.sh" --skip-build >/dev/null 2>&1 &
+inst3_pid=$!
+PIDS_TO_REAP+=("$inst3_pid")
+for _ in $(seq 1 100); do
+  [[ -f "$RB_READY3" ]] && break
+  sleep 0.02
+done
+[[ -f "$RB_READY3" ]] || fail "normal-failure rollback SIGTERM test never entered rollback"
+kill -TERM "$inst3_pid" 2>/dev/null || true
+inst3_rc=0
+wait "$inst3_pid" || inst3_rc=$?
+untrack_pid "$inst3_pid"
+[[ "$inst3_rc" -eq 1 ]] || fail "normal-failure rollback with SIGTERM should preserve exit 1, got $inst3_rc"
+after_int3="$(cd "$H_INT3" && find . -type f -exec sha256sum {} + | sort)"
+[[ "$before_int3" == "$after_int3" ]] || fail "SIGTERM during normal-failure rollback aborted rollback"
+assert_no_leftovers "$H_INT3"
+
+# 12d. SIGTERM during stub cargo build (--from-source) exits 143 immediately with zero leftovers
+SRC_SIG_REPO="$SANDBOX_ROOT/src_sig_repo"
+make_fake_repo "$SRC_SIG_REPO"
+printf '[package]\nname = "omatainer"\nversion = "0.1.2"\n' > "$SRC_SIG_REPO/Cargo.toml"
+SRC_SIG_BIN="$SANDBOX_ROOT/src_sig_bin"
+make_allowlist_bin "$SRC_SIG_BIN" bash dirname basename pwd id getent grep mktemp mkdir cp chmod mv rm stat readlink tr cut find sleep
+printf '#!/usr/bin/env bash\nexit 0\n' > "$SRC_SIG_BIN/cc"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$SRC_SIG_BIN/pkg-config"
+CARGO_READY="$SANDBOX_ROOT/cargo_sig_ready"
+cat > "$SRC_SIG_BIN/cargo" <<EOF
+#!/usr/bin/env bash
+: > "$CARGO_READY"
+exec sleep 5
+EOF
+chmod +x "$SRC_SIG_BIN/cc" "$SRC_SIG_BIN/pkg-config" "$SRC_SIG_BIN/cargo"
+H_CARGO_SIG="$SANDBOX_ROOT/home_cargo_sig"
+mkdir -p "$H_CARGO_SIG"
+HOME="$H_CARGO_SIG" XDG_CONFIG_HOME="$H_CARGO_SIG/.config" XDG_DATA_HOME="$H_CARGO_SIG/.local/share" \
+  PATH="$SRC_SIG_BIN" "$SRC_SIG_REPO/scripts/install-omarchy.sh" --bin-only >/dev/null 2>&1 &
+cargo_sig_pid=$!
+PIDS_TO_REAP+=("$cargo_sig_pid")
+for _ in $(seq 1 100); do
+  [[ -f "$CARGO_READY" ]] && break
+  sleep 0.05
+done
+[[ -f "$CARGO_READY" ]] || fail "stub cargo SIGTERM test never reached cargo"
+cargo_sig_t0="$SECONDS"
+kill -TERM "$cargo_sig_pid" 2>/dev/null || true
+cargo_sig_rc=0
+wait "$cargo_sig_pid" || cargo_sig_rc=$?
+untrack_pid "$cargo_sig_pid"
+[[ "$cargo_sig_rc" -eq 143 ]] || fail "stub cargo SIGTERM should exit 143, got $cargo_sig_rc"
+(( SECONDS - cargo_sig_t0 < 4 )) || fail "stub cargo SIGTERM stalled"
+assert_no_leftovers "$H_CARGO_SIG"
+pass "signal interruption rollback (143, double-SIGTERM, normal-failure rollback SIGTERM, stub cargo SIGTERM) + zero leftovers"
 
 # 13. Real plugin validation & QML lint (when host tools are installed)
 if command -v omarchy >/dev/null 2>&1; then
@@ -1174,7 +1404,7 @@ EOF
   fi
   assert_no_leftovers "$h_cfail"
 
-  # SIGTERM during install.sh download cleans TMPDIR
+  # SIGTERM during install.sh download cleans TMPDIR immediately with exit 143
   local dl_ready="$work/dl_ready"
   STUB_CURL_READY="$dl_ready" HOME="$h_cfail" PATH="$curl_bin" \
     bash "$ROOT_INSTALLER" --version v0.1.2 --bin-only >/dev/null 2>&1 &
@@ -1185,8 +1415,33 @@ EOF
     sleep 0.05
   done
   [[ -f "$dl_ready" ]] || fail "SIGTERM download test never reached curl"
+  local dl_t0="$SECONDS"
   kill -TERM "$dl_pid" 2>/dev/null || true
-  if wait "$dl_pid"; then fail "SIGTERM install.sh should exit non-zero"; fi
+  local dl_rc=0
+  wait "$dl_pid" || dl_rc=$?
+  untrack_pid "$dl_pid"
+  [[ "$dl_rc" -eq 143 ]] || fail "SIGTERM install.sh download should exit 143, got $dl_rc"
+  (( SECONDS - dl_t0 < 4 )) || fail "SIGTERM install.sh download stalled"
+  assert_no_leftovers "$h_cfail"
+
+  # SIGTERM during default install.sh (resolve_latest_tag, no --version) exits 143 immediately
+  local latest_ready="$work/latest_ready"
+  STUB_CURL_READY="$latest_ready" HOME="$h_cfail" PATH="$curl_bin" \
+    bash "$ROOT_INSTALLER" --bin-only >/dev/null 2>&1 &
+  local latest_pid=$!
+  PIDS_TO_REAP+=("$latest_pid")
+  for _ in $(seq 1 100); do
+    [[ -f "$latest_ready" ]] && break
+    sleep 0.05
+  done
+  [[ -f "$latest_ready" ]] || fail "SIGTERM latest-tag test never reached curl"
+  local latest_t0="$SECONDS"
+  kill -TERM "$latest_pid" 2>/dev/null || true
+  local latest_rc=0
+  wait "$latest_pid" || latest_rc=$?
+  untrack_pid "$latest_pid"
+  [[ "$latest_rc" -eq 143 ]] || fail "SIGTERM install.sh resolve_latest_tag should exit 143, got $latest_rc"
+  (( SECONDS - latest_t0 < 4 )) || fail "SIGTERM install.sh resolve_latest_tag stalled"
   assert_no_leftovers "$h_cfail"
 
   # 2. Stub wget (NO curl): tests 302 relative & case-insensitive HTTPS redirect AND rejects HTTP downgrade
@@ -1212,6 +1467,10 @@ done
 if [[ "\$max_redir_zero" -ne 1 || "\$tls12" -ne 1 ]]; then
   echo "wget stub error: missing --max-redirect=0 or --secure-protocol=TLSv1_2" >&2
   exit 95
+fi
+if [[ "\${STUB_WGET_READY:-}" != "" ]]; then
+  : > "\$STUB_WGET_READY"
+  exec sleep 5
 fi
 if [[ "\${STUB_WGET_DOWNGRADE:-0}" == "1" ]]; then
   printf '  HTTP/1.1 302 Found\r\n  location: http://insecure.example.com/evil.tar.gz\r\n' >&2
@@ -1252,6 +1511,26 @@ EOF
   if STUB_WGET_DOWNGRADE=1 HOME="$h_wd" PATH="$wget_bin" bash "$ROOT_INSTALLER" --version v0.1.2 --bin-only >/dev/null 2>&1; then
     fail "wget HTTPS->HTTP redirect downgrade MUST fail closed"
   fi
+  assert_no_leftovers "$h_wd"
+
+  # SIGTERM during wget download exits 143 immediately with zero leftovers
+  local wget_ready="$work/wget_ready"
+  STUB_WGET_READY="$wget_ready" HOME="$h_wd" PATH="$wget_bin" \
+    bash "$ROOT_INSTALLER" --version v0.1.2 --bin-only >/dev/null 2>&1 &
+  local wg_pid=$!
+  PIDS_TO_REAP+=("$wg_pid")
+  for _ in $(seq 1 100); do
+    [[ -f "$wget_ready" ]] && break
+    sleep 0.05
+  done
+  [[ -f "$wget_ready" ]] || fail "SIGTERM wget test never reached wget"
+  local wg_t0="$SECONDS"
+  kill -TERM "$wg_pid" 2>/dev/null || true
+  local wg_rc=0
+  wait "$wg_pid" || wg_rc=$?
+  untrack_pid "$wg_pid"
+  [[ "$wg_rc" -eq 143 ]] || fail "SIGTERM install.sh wget should exit 143, got $wg_rc"
+  (( SECONDS - wg_t0 < 4 )) || fail "SIGTERM install.sh wget stalled"
   assert_no_leftovers "$h_wd"
 
   # 3. No downloader (neither curl nor wget)
@@ -1364,8 +1643,13 @@ test_delegated_rollback() {
     sleep 0.05
   done
   [[ -f "$del_ready" ]] || fail "delegated SIGTERM test never reached hyprctl reload"
+  local del_t0="$SECONDS"
   kill -TERM "$del_pid" 2>/dev/null || true
-  if wait "$del_pid"; then fail "interrupted delegated install.sh should exit non-zero"; fi
+  local del_rc=0
+  wait "$del_pid" || del_rc=$?
+  untrack_pid "$del_pid"
+  [[ "$del_rc" -eq 143 ]] || fail "interrupted delegated install.sh should exit 143, got $del_rc"
+  (( SECONDS - del_t0 < 4 )) || fail "delegated SIGTERM stalled"
   after3="$(cd "$h3" && find . -type f -exec sha256sum {} + | sort)"
   [[ "$before3" == "$after3" ]] || fail "delegated SIGTERM rollback did not restore byte-for-byte"
   assert_no_leftovers "$h3"
@@ -1383,9 +1667,14 @@ test_release_helper_scripts() {
 assert_no_ansi_file() {
   local f="$1"
   local label="$2"
-  if LC_ALL=C grep -q $'\x1b' -- "$f" 2>/dev/null; then
-    fail "raw ANSI escape found in $label"
-  fi
+  [[ -f "$f" && -r "$f" ]] || fail "missing or unreadable file for ANSI check: $label ($f)"
+  local rc=0
+  LC_ALL=C grep -aFq -e $'\x1b' -- "$f" || rc=$?
+  case "$rc" in
+    0) fail "raw ANSI escape found in $label" ;;
+    1) return 0 ;;
+    *) fail "ANSI check grep failed (rc=$rc) on $label ($f)" ;;
+  esac
 }
 
 test_release_local_cli_and_guards() {
@@ -1983,31 +2272,6 @@ test_check_release_integrity_negative_fixtures() {
 mkdir -p "$ROOT/target"
 DISK_WORK="$(mktemp -d "$ROOT/target/.test-release-local.XXXXXX")"
 
-INSTALL_TEST_JOBS="${INSTALL_TEST_JOBS:-}"
-if [[ -z "$INSTALL_TEST_JOBS" ]]; then
-  _cpus="$(nproc 2>/dev/null || echo 4)"
-  if [[ "$_cpus" =~ ^[1-9][0-9]*$ ]]; then
-    INSTALL_TEST_JOBS="$_cpus"
-  else
-    INSTALL_TEST_JOBS=4
-  fi
-  _total_mb=0
-  _avail_mb=0
-  if [[ -r /proc/meminfo ]]; then
-    _total_mb="$(awk '$1 == "MemTotal:" { printf "%d\n", int($2 / 1024); exit }' /proc/meminfo)"
-    _avail_mb="$(awk '$1 == "MemAvailable:" { printf "%d\n", int($2 / 1024); exit }' /proc/meminfo)"
-  fi
-  if [[ "$_total_mb" =~ ^[0-9]+$ ]] && (( _total_mb > 0 && _total_mb < 8192 )); then
-    if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb > 0 && _avail_mb < 1536 )); then
-      (( INSTALL_TEST_JOBS > 2 )) && INSTALL_TEST_JOBS=2
-    else
-      (( INSTALL_TEST_JOBS > 3 )) && INSTALL_TEST_JOBS=3
-    fi
-  else
-    (( INSTALL_TEST_JOBS > 6 )) && INSTALL_TEST_JOBS=6
-  fi
-fi
-
 MODULAR_TESTS=(
   test_vanilla_hyprland_standalone
   test_install_omarchy_binary_flag
@@ -2024,30 +2288,33 @@ MODULAR_TESTS=(
   test_check_release_integrity_negative_fixtures
 )
 
-declare -A _MT_PIDS=()
+declare -A _MT_BY_PID=()
 declare -A _MT_RCS=()
-declare -a _MT_ACTIVE=()
 
 _mt_reap_one() {
+  (( ${#_MT_ACTIVE[@]} > 0 )) || return 0
+  local done_pid="" rc=0
+  if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    wait -n -p done_pid "${_MT_ACTIVE[@]}" || rc=$?
+    if [[ -z "$done_pid" || -z "${_MT_BY_PID[$done_pid]+x}" ]]; then
+      done_pid="${_MT_ACTIVE[0]}"
+      rc=0
+      wait "$done_pid" || rc=$?
+    fi
+  else
+    done_pid="${_MT_ACTIVE[0]}"
+    wait "$done_pid" || rc=$?
+  fi
+  local done_name="${_MT_BY_PID[$done_pid]}"
+  _MT_RCS["$done_name"]="$rc"
+  unset '_MT_BY_PID[$done_pid]'
   local -a next_active=()
-  local pid="" reaped=0
-  for pid in "${_MT_ACTIVE[@]}"; do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      local rc=0
-      wait "$pid" || rc=$?
-      _MT_RCS["$pid"]="$rc"
-      reaped=1
-    else
-      next_active+=("$pid")
+  local p=""
+  for p in "${_MT_ACTIVE[@]}"; do
+    if [[ "$p" != "$done_pid" ]]; then
+      next_active+=("$p")
     fi
   done
-  if (( reaped == 0 && ${#next_active[@]} > 0 )); then
-    pid="${next_active[0]}"
-    local rc=0
-    wait "$pid" || rc=$?
-    _MT_RCS["$pid"]="$rc"
-    next_active=("${next_active[@]:1}")
-  fi
   _MT_ACTIVE=("${next_active[@]}")
 }
 
@@ -2055,38 +2322,62 @@ for _mt in "${MODULAR_TESTS[@]}"; do
   while (( ${#_MT_ACTIVE[@]} >= INSTALL_TEST_JOBS )); do
     _mt_reap_one
   done
+  rm -f -- "$SANDBOX_ROOT/_${_mt}.ok"
   (
-    trap - EXIT
+    trap - EXIT INT TERM HUP
+    PIDS_TO_REAP=()
+    _worker_cleanup() {
+      local wrc=$?
+      trap '' INT TERM HUP
+      set +e
+      local wp=""
+      for wp in "${PIDS_TO_REAP[@]:-}"; do
+        [[ -n "$wp" ]] || continue
+        _kill_tree "$wp"
+        kill -TERM "$wp" 2>/dev/null || true
+      done
+      for wp in "${PIDS_TO_REAP[@]:-}"; do
+        [[ -n "$wp" ]] || continue
+        wait "$wp" 2>/dev/null || true
+      done
+      PIDS_TO_REAP=()
+      return "$wrc"
+    }
+    trap _worker_cleanup EXIT
     export TMPDIR="$SANDBOX_ROOT/tmp_${_mt}"
     mkdir -p "$TMPDIR"
     "$_mt"
+    : > "$SANDBOX_ROOT/_${_mt}.ok"
   ) >"$SANDBOX_ROOT/_${_mt}.log" 2>&1 &
   _pid=$!
-  _MT_PIDS["$_mt"]="$_pid"
+  _MT_BY_PID["$_pid"]="$_mt"
   _MT_ACTIVE+=("$_pid")
 done
 
-for _mt in "${MODULAR_TESTS[@]}"; do
-  _pid="${_MT_PIDS[$_mt]}"
-  if [[ -z "${_MT_RCS[$_pid]+x}" ]]; then
-    _rc=0
-    wait "$_pid" || _rc=$?
-    _MT_RCS["$_pid"]="$_rc"
-  fi
+while (( ${#_MT_ACTIVE[@]} > 0 )); do
+  _mt_reap_one
 done
 
 _mt_failed=0
+_mt_passed=0
 for _mt in "${MODULAR_TESTS[@]}"; do
-  _pid="${_MT_PIDS[$_mt]}"
-  _rc="${_MT_RCS[$_pid]}"
-  if [[ "$_rc" -eq 0 ]]; then
-    cat "$SANDBOX_ROOT/_${_mt}.log"
+  _rc="${_MT_RCS[$_mt]:-1}"
+  _has_ok=0
+  if [[ -f "$SANDBOX_ROOT/_${_mt}.ok" ]]; then
+    _has_ok=1
+  fi
+  if (( _rc == 0 && _has_ok == 1 )); then
+    cat -- "$SANDBOX_ROOT/_${_mt}.log"
+    _mt_passed=$((_mt_passed + 1))
   else
-    cat "$SANDBOX_ROOT/_${_mt}.log" >&2
+    if [[ -s "$SANDBOX_ROOT/_${_mt}.log" ]]; then
+      cat -- "$SANDBOX_ROOT/_${_mt}.log" >&2
+    fi
+    printf 'FAIL: %s failed (exit=%s, ok_sentinel=%d)\n' "$_mt" "$_rc" "$_has_ok" >&2
     _mt_failed=1
   fi
 done
-if (( _mt_failed != 0 )); then
+if (( _mt_failed != 0 || _mt_passed != ${#MODULAR_TESTS[@]} )); then
   exit 1
 fi
 

@@ -16,6 +16,23 @@ PASS_COUNT=0
 FAIL_COUNT=0
 TEST_ROOT=""
 CLEANUP_DONE=0
+declare -a ACTIVE_PIDS=()
+
+_kill_tree() {
+  local parent="$1"
+  local proc_dir="" cpid="" line="" rest="" _st="" _ppid="" _rest=""
+  for proc_dir in /proc/[0-9]*; do
+    [[ -r "$proc_dir/stat" ]] || continue
+    IFS= read -r line < "$proc_dir/stat" 2>/dev/null || continue
+    rest="${line##*') '}"
+    read -r _st _ppid _rest <<< "$rest"
+    if [[ "$_ppid" == "$parent" ]]; then
+      cpid="${proc_dir#/proc/}"
+      _kill_tree "$cpid"
+      kill -TERM "$cpid" 2>/dev/null || true
+    fi
+  done
+}
 
 safe_rm_dir() {
   local d="$1"
@@ -31,14 +48,27 @@ cleanup() {
     return "$rc"
   fi
   CLEANUP_DONE=1
+  trap '' INT TERM HUP
   set +e
+  local pid=""
+  for pid in "${ACTIVE_PIDS[@]}"; do
+    [[ -n "$pid" ]] || continue
+    _kill_tree "$pid"
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  for pid in "${ACTIVE_PIDS[@]}"; do
+    [[ -n "$pid" ]] || continue
+    wait "$pid" 2>/dev/null || true
+  done
+  ACTIVE_PIDS=()
   safe_rm_dir "${TEST_ROOT:-}"
   return "$rc"
 }
 
 on_signal() {
   local sig_rc="$1"
-  trap - INT TERM HUP
+  trap '' INT TERM HUP
+  set +e
   cleanup
   exit "$sig_rc"
 }
@@ -72,6 +102,9 @@ resolve_bin() {
   fi
   for dir in "${search_dirs[@]}"; do
     [[ -n "$dir" && -x "$dir/$name" && ! -d "$dir/$name" ]] || continue
+    case "$dir" in
+      */mise/shims|*/.asdf/shims) continue ;;
+    esac
     resolved="$(readlink -f -- "$dir/$name" 2>/dev/null || true)"
     [[ -n "$resolved" && -x "$resolved" ]] || continue
     case "$(basename -- "$resolved")" in
@@ -426,10 +459,34 @@ mkdir -p -- "$FX_REPO/target"
 printf 'fake:fp:1\n' > "$FX_REPO/target/.gitleaksignore"
 git_clean "$FX_REPO" add -f target/.gitleaksignore
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
-git_clean "$FX_REPO" rm -q -f target/.gitleaksignore
 assert_rc 1 "tracked target/.gitleaksignore caught via git ls-files"
 assert_match "Unexpected tracked gitleaks override file" "tracked pruned override msg"
-pass "missing gitleaks fail-closed, non-strict skip, and override preflight (root/broken/nested/tracked-target)"
+
+# Staged-then-deleted .gitleaksignore (in git index only, absent from worktree) still caught
+rm -f -- "$FX_REPO/target/.gitleaksignore"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+git_clean "$FX_REPO" rm -q -f --cached target/.gitleaksignore
+assert_rc 1 "staged-only deleted .gitleaksignore caught via git ls-files"
+assert_match "Unexpected tracked gitleaks override file" "staged-only override msg"
+
+# Failing git ls-files -z MUST fail closed (never silently pass override check)
+FAIL_GIT_BIN="$FX_DIR/fail-git-bin"
+mkdir -p -- "$FAIL_GIT_BIN"
+cp -a -- "$FX_BIN"/. "$FAIL_GIT_BIN/"
+rm -f -- "$FAIL_GIT_BIN/git"
+cat > "$FAIL_GIT_BIN/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "ls-files" ]]; then
+  echo "fatal: simulated corrupted git index" >&2
+  exit 128
+fi
+exec "$REAL_GIT" "\$@"
+EOF
+chmod 0755 "$FAIL_GIT_BIN/git"
+run_ci "$FX_HOME" "$FAIL_GIT_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "failing git ls-files -z fails closed in override check"
+assert_match "git ls-files -z failed during gitleaks override check" "failing git ls-files msg"
+pass "missing gitleaks fail-closed, non-strict skip, and override preflight (root/broken/nested/tracked/staged-only/ls-files-error)"
 }
 
 # 3. Missing git with .git present fails closed; non-git dir nested in parent git stays non-git
@@ -650,7 +707,29 @@ rm -f -- "$FX_REPO/scripts"
 mv "$FX_DIR/real-scripts" "$FX_REPO/scripts"
 assert_rc 1 "symlinked scripts/ directory rejected"
 assert_match "scripts directory missing or symlink" "symlink scripts msg"
-pass "TMPDIR, HOME/.cache, .git, and scripts/ symlink/path hardening"
+
+# Missing HOME rejected by batched validate_startup_dirs
+run_ci "$FX_DIR/missing-home" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "missing HOME rejected by validate_startup_dirs"
+assert_match "HOME does not exist" "missing HOME msg"
+
+# Symlinked ci-local.sh script path rejected by validate_startup_dirs
+SYM_SCRIPT="$FX_DIR/ci-local-link.sh"
+ln -s "$CI_LOCAL" "$SYM_SCRIPT"
+LAST_RC=0
+LAST_OUT="$(env -i \
+  "HOME=$FX_HOME" \
+  "PATH=$FX_BIN" \
+  "LANG=C.UTF-8" \
+  "LC_ALL=C.UTF-8" \
+  "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" \
+  "_OMATAINER_CI_ACTIVE_REPO=${_OMATAINER_CI_ACTIVE_REPO:-$ROOT}" \
+  "$REAL_BASH" -- "$SYM_SCRIPT" 2>&1)" || LAST_RC=$?
+rm -f -- "$SYM_SCRIPT"
+assert_rc 1 "symlinked ci-local.sh script path rejected"
+assert_match "Refusing missing or symlinked script path" "symlinked script msg"
+pass "TMPDIR, HOME/.cache, .git, scripts/, and startup-dir symlink/path hardening"
 }
 
 # 7. R2 gitleaks scanning: staged, unpushed HEAD~1 (with clean HEAD + remote), no-remote HEAD,
@@ -852,41 +931,44 @@ if [[ -z "$CI_TEST_JOBS" ]]; then
   fi
   if [[ "$_total_mb" =~ ^[0-9]+$ ]] && (( _total_mb > 0 && _total_mb < 8192 )); then
     if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb > 0 && _avail_mb < 1536 )); then
-      (( CI_TEST_JOBS > 2 )) && CI_TEST_JOBS=2
+      if (( CI_TEST_JOBS > 2 )); then CI_TEST_JOBS=2; fi
     else
-      (( CI_TEST_JOBS > 3 )) && CI_TEST_JOBS=3
+      if (( CI_TEST_JOBS > 3 )); then CI_TEST_JOBS=3; fi
     fi
   else
-    (( CI_TEST_JOBS > 8 )) && CI_TEST_JOBS=8
+    if (( CI_TEST_JOBS > 8 )); then CI_TEST_JOBS=8; fi
   fi
 fi
 [[ "$CI_TEST_JOBS" =~ ^[1-9][0-9]*$ ]] || fail "CI_TEST_JOBS must be a positive integer (got '$CI_TEST_JOBS')"
 
 TEST_GROUPS=(group_1 group_2 group_3 group_4 group_5 group_6 group_7 group_8 group_9 group_10)
-declare -A GROUP_PIDS=()
+declare -A GROUP_BY_PID=()
 declare -A GROUP_RCS=()
-declare -a ACTIVE_PIDS=()
 
 _reap_one() {
-  local next_active=()
-  local pid="" reaped=0
-  for pid in "${ACTIVE_PIDS[@]}"; do
-    if ! kill -0 "$pid" 2>/dev/null; then
-      local rc=0
-      wait "$pid" || rc=$?
-      GROUP_RCS["$pid"]="$rc"
-      reaped=1
-    else
-      next_active+=("$pid")
+  (( ${#ACTIVE_PIDS[@]} > 0 )) || return 0
+  local done_pid="" rc=0
+  if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    wait -n -p done_pid "${ACTIVE_PIDS[@]}" || rc=$?
+    if [[ -z "$done_pid" || -z "${GROUP_BY_PID[$done_pid]+x}" ]]; then
+      done_pid="${ACTIVE_PIDS[0]}"
+      rc=0
+      wait "$done_pid" || rc=$?
+    fi
+  else
+    done_pid="${ACTIVE_PIDS[0]}"
+    wait "$done_pid" || rc=$?
+  fi
+  local done_group="${GROUP_BY_PID[$done_pid]}"
+  GROUP_RCS["$done_group"]="$rc"
+  unset 'GROUP_BY_PID[$done_pid]'
+  local -a next_active=()
+  local p=""
+  for p in "${ACTIVE_PIDS[@]}"; do
+    if [[ "$p" != "$done_pid" ]]; then
+      next_active+=("$p")
     fi
   done
-  if (( reaped == 0 && ${#next_active[@]} > 0 )); then
-    pid="${next_active[0]}"
-    local rc=0
-    wait "$pid" || rc=$?
-    GROUP_RCS["$pid"]="$rc"
-    next_active=("${next_active[@]:1}")
-  fi
   ACTIVE_PIDS=("${next_active[@]}")
 }
 
@@ -894,38 +976,41 @@ for g in "${TEST_GROUPS[@]}"; do
   while (( ${#ACTIVE_PIDS[@]} >= CI_TEST_JOBS )); do
     _reap_one
   done
+  rm -f -- "$TEST_ROOT/_${g}.ok"
   (
     trap - EXIT INT TERM HUP
     "$g"
+    : > "$TEST_ROOT/_${g}.ok"
   ) >"$TEST_ROOT/_${g}.log" 2>&1 &
   pid=$!
-  GROUP_PIDS["$g"]="$pid"
+  GROUP_BY_PID["$pid"]="$g"
   ACTIVE_PIDS+=("$pid")
 done
 
-for g in "${TEST_GROUPS[@]}"; do
-  pid="${GROUP_PIDS[$g]}"
-  if [[ -z "${GROUP_RCS[$pid]+x}" ]]; then
-    rc=0
-    wait "$pid" || rc=$?
-    GROUP_RCS["$pid"]="$rc"
-  fi
+while (( ${#ACTIVE_PIDS[@]} > 0 )); do
+  _reap_one
 done
 
 ANY_FAILED=0
 for g in "${TEST_GROUPS[@]}"; do
-  pid="${GROUP_PIDS[$g]}"
-  rc="${GROUP_RCS[$pid]}"
-  if [[ "$rc" -eq 0 ]]; then
-    cat "$TEST_ROOT/_${g}.log"
+  rc="${GROUP_RCS[$g]:-1}"
+  has_ok=0
+  if [[ -f "$TEST_ROOT/_${g}.ok" ]]; then
+    has_ok=1
+  fi
+  if (( rc == 0 && has_ok == 1 )); then
+    cat -- "$TEST_ROOT/_${g}.log"
     PASS_COUNT=$((PASS_COUNT + 1))
   else
-    cat "$TEST_ROOT/_${g}.log" >&2
+    if [[ -s "$TEST_ROOT/_${g}.log" ]]; then
+      cat -- "$TEST_ROOT/_${g}.log" >&2
+    fi
+    printf 'FAIL: %s failed (exit=%s, ok_sentinel=%d)\n' "$g" "$rc" "$has_ok" >&2
     ANY_FAILED=1
   fi
 done
 
-if (( ANY_FAILED != 0 )); then
+if (( ANY_FAILED != 0 || PASS_COUNT != ${#TEST_GROUPS[@]} )); then
   exit 1
 fi
 
