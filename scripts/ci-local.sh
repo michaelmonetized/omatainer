@@ -9,18 +9,60 @@
 # Standalone invocation should serialize heavy Rust builds externally (do NOT
 # self-lock inside this script, or run-ci.sh would deadlock):
 #   flock -o -w 600 /tmp/fleet-ci-heavy.lock nice -n 10 bash scripts/ci-local.sh
-set -euo pipefail
+# Scrub any inherited exported shell functions (BASH_FUNC_*) and hostile shell
+# options BEFORE enabling strict mode or invoking builtins/binaries so callers
+# cannot shadow set, unset, builtin, command, compgen, read, shopt, export,
+# env, find, bash, git, python3, cargo, or gitleaks — even under simultaneous
+# shadowing, TMOUT, hostile SHELLOPTS/BASHOPTS, or POSIXLY_CORRECT smuggling.
+POSIXLY_CORRECT=1
+unset -f -- unset builtin command compgen read set true shopt export exec 2>/dev/null || :
+set +o posix +o allexport +o noclobber +o noglob +o keyword +o xtrace +o verbose +o monitor +o errtrace +o functrace +o physical +o histexpand
+builtin export -n -- SHELLOPTS BASHOPTS 2>/dev/null || builtin true
+builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT PS4
+if [[ -n "${BASH_XTRACEFD+x}" ]]; then
+  _fleet_ci_fd0="" _fleet_ci_fd1="" _fleet_ci_fd2=""
+  if { builtin true 9<&0; } 2>/dev/null; then exec {_fleet_ci_fd0}<&0; fi
+  if { builtin true 9>&1; } 2>/dev/null; then exec {_fleet_ci_fd1}>&1; fi
+  if { builtin true 9>&2; }; then exec {_fleet_ci_fd2}>&2; fi
+  builtin unset -v -- BASH_XTRACEFD
+  if [[ -n "$_fleet_ci_fd0" ]]; then exec 0<&"$_fleet_ci_fd0" {_fleet_ci_fd0}<&-; fi
+  if [[ -n "$_fleet_ci_fd1" ]]; then exec 1>&"$_fleet_ci_fd1" {_fleet_ci_fd1}>&-; fi
+  if [[ -n "$_fleet_ci_fd2" ]]; then exec 2>&"$_fleet_ci_fd2" {_fleet_ci_fd2}>&-; fi
+  builtin unset -v -- _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2
+fi
+builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug 2>/dev/null || builtin true
+while IFS= builtin read -r _fleet_ci_fn; do
+  if [[ -n "$_fleet_ci_fn" ]]; then
+    builtin unset -f -- "$_fleet_ci_fn"
+  fi
+done < <(builtin compgen -A function || builtin true)
+builtin unset -v -- _fleet_ci_fn
+IFS=$' \t\n'
+builtin set -euo pipefail
+_fleet_ci_env_bin="env"
+if [[ -x /usr/bin/env ]]; then
+  _fleet_ci_env_bin="/usr/bin/env"
+fi
+while IFS= builtin read -r -d '' _fleet_ci_env; do
+  if [[ "${_fleet_ci_env%%=*}" == BASH_FUNC_* ]]; then
+    builtin printf 'ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: %s\n' "${_fleet_ci_env%%=*}" >&2
+    builtin exit 1
+  fi
+done < <("$_fleet_ci_env_bin" -0)
+builtin wait "$!"
+builtin unset -v -- _fleet_ci_env _fleet_ci_env_bin
 
-unset CDPATH BASH_ENV ENV \
+builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST \
+  TAR_OPTIONS UNZIP UNZIPOPT GZIP BZIP BZIP2 XZ_OPT XZ_DEFAULTS \
   DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS \
   HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
 
 # Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, and OMATAINER_*
 # overrides so builds, tests, and secret scans never inherit host state.
 for _ci_var in "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" "${!OMATAINER_@}"; do
-  unset "$_ci_var"
+  builtin unset -v -- "$_ci_var"
 done
-unset _ci_var
+builtin unset -v -- _ci_var
 
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -98,7 +140,7 @@ bootstrap_path() {
     home_clean="${home_clean%/}"
   done
   local -a preferred=()
-  if [[ -n "$home_clean" && "$home_clean" != "/" && ! -L "$home_clean" && -d "$home_clean" ]]; then
+  if [[ -n "$home_clean" && "$home_clean" == /* && "$home_clean" != "/" && "$home_clean" != *:* && "$home_clean" != *$'\n'* && "$home_clean" != *$'\r'* && ! -L "$home_clean" && -d "$home_clean" ]]; then
     preferred=(
       "$home_clean/.local/bin"
       "$home_clean/.vite-plus/bin"
@@ -289,8 +331,14 @@ if mode == "tmpdir":
         sys.exit(1)
     canon = os.path.realpath(trimmed, strict=True)
     norm = os.path.normpath(trimmed)
+    if "\n" in canon or "\r" in canon:
+        sys.stderr.write(f"ERROR [ci-local]: refusing newline in canonical {label}\n")
+        sys.exit(1)
     if canon != norm or canon == "/":
         sys.stderr.write(f"ERROR [ci-local]: refusing {label} resolving through symlink or root: {raw} -> {canon}\n")
+        sys.exit(1)
+    if not os.access(canon, os.R_OK | os.W_OK | os.X_OK):
+        sys.stderr.write(f"ERROR [ci-local]: {label} is not readable/writable/searchable: {raw}\n")
         sys.exit(1)
     sys.stdout.write(canon)
 elif mode in ("absdir", "dir"):
@@ -313,6 +361,9 @@ elif mode in ("absdir", "dir"):
         sys.stderr.write(f"ERROR [ci-local]: {label} is not a directory: {raw}\n")
         sys.exit(1)
     canon = os.path.realpath(trimmed, strict=True)
+    if "\n" in canon or "\r" in canon:
+        sys.stderr.write(f"ERROR [ci-local]: refusing newline in canonical {label}\n")
+        sys.exit(1)
     if canon == "/":
         sys.stderr.write(f"ERROR [ci-local]: refusing root directory as {label}\n")
         sys.exit(1)
@@ -370,8 +421,12 @@ def validate(mode: str, raw: str, label: str) -> str:
             fail(f"{label} is not a directory: {raw}")
         canon = os.path.realpath(trimmed, strict=True)
         norm = os.path.normpath(trimmed)
+        if "\n" in canon or "\r" in canon:
+            fail(f"refusing newline in canonical {label}")
         if canon != norm or canon == "/":
             fail(f"refusing {label} resolving through symlink or root: {raw} -> {canon}")
+        if not os.access(canon, os.R_OK | os.W_OK | os.X_OK):
+            fail(f"{label} is not readable/writable/searchable: {raw}")
         return canon
 
     if mode == "absdir":
@@ -389,6 +444,8 @@ def validate(mode: str, raw: str, label: str) -> str:
     if not stat.S_ISDIR(st.st_mode):
         fail(f"{label} is not a directory: {raw}")
     canon = os.path.realpath(trimmed, strict=True)
+    if "\n" in canon or "\r" in canon:
+        fail(f"refusing newline in canonical {label}")
     if canon == "/":
         fail(f"refusing root directory as {label}")
     return canon
@@ -438,7 +495,7 @@ SCRIPT_DIR="${_ci_startup_vals[1]}"
 SCRIPT_REPO_DIR="${_ci_startup_vals[2]}"
 REPO_DIR="${_ci_startup_vals[3]}"
 tmp_canon="${_ci_startup_vals[4]}"
-unset _ci_startup_vals _ci_item _ci_startup_fd _ci_startup_pid _ci_startup_rc
+builtin unset -v -- _ci_startup_vals _ci_item _ci_startup_fd _ci_startup_pid _ci_startup_rc
 
 export _OMATAINER_CI_ACTIVE_REPO="$REPO_DIR"
 
@@ -463,10 +520,13 @@ if (( use_caller_tmp == 0 )); then
     die "Cache path exists and is not a directory: $cache_dir"
   fi
   mkdir -p -- "$cache_dir"
-  [[ -d "$cache_dir" && ! -L "$cache_dir" ]] || die "Cache path is not a regular directory: $cache_dir"
+  cache_canon="$(validate_dir_py tmpdir "$cache_dir" "cache directory")"
+  if [[ "$cache_canon" == "$REPO_DIR" || "$cache_canon" == "$REPO_DIR/"* ]]; then
+    die "Refusing cache directory inside repository directory: $cache_canon"
+  fi
   old_umask="$(umask)"
   umask 077
-  CI_TMPDIR="$(mktemp -d -- "$cache_dir/omatainer-ci.XXXXXX")"
+  CI_TMPDIR="$(mktemp -d -- "$cache_canon/omatainer-ci.XXXXXX")"
   umask "$old_umask"
   [[ -d "$CI_TMPDIR" && ! -L "$CI_TMPDIR" ]] || die "Failed to create private temporary directory"
   export TMPDIR="$CI_TMPDIR"
@@ -601,8 +661,8 @@ import shutil
 import stat
 import sys
 
-if not hasattr(os, "O_NOFOLLOW"):
-    sys.stderr.write("ERROR [ci-local]: os.O_NOFOLLOW is required for safe secret-scan staging\n")
+if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK")):
+    sys.stderr.write("ERROR [ci-local]: os.O_NOFOLLOW/O_DIRECTORY/O_NONBLOCK are required for safe secret-scan staging\n")
     sys.exit(1)
 
 mode, repo_dir, scan_dir, tracked_path, untracked_path = sys.argv[1:6]
@@ -639,7 +699,7 @@ def is_heavy_untracked(parts):
 
 
 dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
-leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0)
+leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
 dst_flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 
 
@@ -881,6 +941,9 @@ umask 077
 canon_home_bytes="$(LC_ALL=C printf '%s' "$CANON_HOME" | wc -c)"
 if (( canon_home_bytes + 17 <= 32 )); then
   test_parent="$CANON_HOME/.cache"
+  if [[ "$test_parent" == "$REPO_DIR" || "$test_parent" == "$REPO_DIR/"* ]]; then
+    die "Refusing TEST_TMPDIR parent inside repository directory: $test_parent"
+  fi
   [[ ! -L "$test_parent" ]] || die "Refusing symlinked cache directory for TEST_TMPDIR: $test_parent"
   if [[ -e "$test_parent" && ! -d "$test_parent" ]]; then
     die "Cache path exists and is not a directory: $test_parent"
@@ -944,7 +1007,7 @@ check_shell_syntax() {
   done
   shopt -s nullglob
   for s in scripts/*.sh; do
-    [[ -z "${checked[$s]:-}" ]] || continue
+    [[ -z "${checked["$s"]:-}" ]] || continue
     [[ -f "$s" && ! -L "$s" ]] || die "Refusing non-regular or symlinked shell script: $s"
     printf 'bash -n -- %s\n' "$s"
     bash -n -- "$s"
@@ -972,14 +1035,14 @@ check_python_syntax() {
   done
   shopt -s nullglob
   for f in scripts/*.py; do
-    [[ -z "${seen[$f]:-}" ]] || continue
+    [[ -z "${seen["$f"]:-}" ]] || continue
     [[ -f "$f" && ! -L "$f" ]] || die "Refusing non-regular or symlinked python script: $f"
     py_files+=("$f")
   done
   shopt -u nullglob
   (( ${#py_files[@]} > 0 )) || die "No python scripts found under scripts/"
-  printf 'python3 -B -m py_compile -- %s\n' "${py_files[*]}"
-  PYTHONPYCACHEPREFIX="$CI_WORK/pycache" python3 -B -m py_compile -- "${py_files[@]}"
+  printf 'python3 -I -B -X pycache_prefix=%s -m py_compile -- %s\n' "$CI_WORK/pycache" "${py_files[*]}"
+  python3 -I -B -X pycache_prefix="$CI_WORK/pycache" -m py_compile -- "${py_files[@]}"
 }
 run_stage "python syntax check (scripts/*.py)" check_python_syntax
 
