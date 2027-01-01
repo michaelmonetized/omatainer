@@ -60,6 +60,7 @@ while IFS= builtin read -r _fleet_ci_fn; do
 done < <(builtin compgen -A function || builtin true)
 builtin wait "$!" 2>/dev/null || builtin true
 builtin unset -v -- _fleet_ci_fn
+builtin export -n -- IFS 2>/dev/null || builtin true
 IFS=$' \t\n'
 builtin set -euo pipefail
 _fleet_ci_env_bin=""
@@ -94,12 +95,15 @@ builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE BASH_COMP
   TMP TEMP CI_TMPDIR CI_WORK BASE_TMPDIR TEST_TMPDIR CLEANUP_DONE EMPTY_IGNORE \
   STRICT SKIP_GITLEAKS REQUIRE_GITLEAKS CARGO_OFFLINE CLIPPY_DENY_WARNINGS \
   CLI_STRICT CLI_SKIP_GITLEAKS CLI_FROZEN \
+  env_strict env_skip_gitleaks env_require_gitleaks env_cargo_offline env_temp_clone env_clippy_deny_warnings \
+  avail_mb old_umask tmp_fs canon_home_bytes stages_run tool cargo_lock_args clippy_tail \
   SCRIPT_SOURCE INVOKED_SCRIPT SCRIPT_PARENT INVOKED_PARENT SCRIPT_DIR INVOKED_DIR SCRIPT_REPO_DIR \
   CANON_HOME REPO_DIR tmp_canon cache_canon cache_dir use_caller_tmp \
-  test_parent test_parent_canon _paths_out _paths_rest _mk_dir IN_GIT_REPO \
+  test_parent test_parent_canon _paths_out _paths_rest _mk_dir _mk_rc _mk_canon _py_rc IN_GIT_REPO \
   READLINK_BIN PYTHON3_BIN ENV_BIN FIND_BIN MKTEMP_BIN DIRNAME_BIN STAT_BIN \
   BASH_BIN GIT_BIN GITLEAKS_BIN CARGO_BIN \
-  _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed
+  _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed \
+  _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin
 
 # Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, OMATAINER_*, CLIPPY_*,
 # and non-allowlisted CARGO*/RUST* overrides so builds, tests, and secret scans
@@ -575,33 +579,45 @@ MKTEMP_BIN="$(resolve_nonshim mktemp)" || die "Required tool not found on PATH: 
 DIRNAME_BIN="$(resolve_nonshim dirname)" || die "Required tool not found on PATH: dirname"
 STAT_BIN="$(resolve_nonshim stat || true)"
 
-# Validate directory paths via Python (trailing-slash, lstat('/sym/.'), newline,
-# writability, and ancestor-symlink safe; uses direct os.write on stderr so
-# Bash 5.3 $(...) O_RDONLY FD 2 never triggers CPython exit 120).
+# Validate directory paths via Python (trailing-slash, lstat('/sym/.'), '..'
+# symlink-traversal, newline, writability, and ancestor-symlink safe; uses direct
+# os.write(2, ...) + warnings.showwarning direct-FD-2 hook so 2>&- (EBADF) or
+# broken-pipe (EPIPE) stderr never triggers CPython exit 120).
 # mode=tmpdir: absolute, non-'/', no '.'/'..', zero symlink components anywhere, existing dir.
 # mode=absdir: absolute, non-'/', no '.'/'..', non-symlink existing dir, canonical != '/'.
-# mode=dir:    non-empty, non-'/', no '.' bypasses, target non-symlink existing dir, canonical != '/'.
+# mode=dir:    non-empty, non-'/', no '.' or non-leading '..' bypasses, target non-symlink existing dir, canonical != '/'.
 validate_dir_py() {
   local mode="$1" raw="$2" label="$3"
   "$PYTHON3_BIN" -I -B - "$mode" "$raw" "$label" <<'PY'
 import os
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
-    if sys.stderr is None:
-        return
     try:
-        fd = sys.stderr.fileno()
         view = memoryview(msg.encode("utf-8", "replace"))
         while view:
-            n = os.write(fd, view)
+            n = os.write(2, view)
             if n <= 0:
                 break
             view = view[n:]
-    except (OSError, ValueError, AttributeError):
+    except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def fail(msg):
@@ -664,10 +680,19 @@ elif mode in ("absdir", "dir"):
         if os.path.isabs(trimmed):
             if "." in parts:
                 fail(f"refusing '.' component in {label}: {raw}")
+            if ".." in parts:
+                fail(f"refusing '..' component in {label}: {raw}")
         elif trimmed != ".":
             check_parts = parts[1:] if parts and parts[0] == "." else parts
             if "." in check_parts:
                 fail(f"refusing '.' component in {label}: {raw}")
+            seen_non_dotdot = False
+            for part in check_parts:
+                if part == "..":
+                    if seen_non_dotdot:
+                        fail(f"refusing '..' component in {label}: {raw}")
+                else:
+                    seen_non_dotdot = True
     try:
         st = os.lstat(trimmed)
     except OSError as exc:
@@ -692,7 +717,8 @@ PY
 
 # Validate startup directories in a single Python invocation (preserving exact
 # check order and fail-closed symlink/lstat('/sym/.')/newline/'.'/'..'/'/'
-# semantics with zero post-startup process substitutions).
+# semantics with zero post-startup process substitutions, direct os.write(2, ...)
+# + warnings.showwarning direct-FD-2 hook so 2>&- or EPIPE never triggers exit 120).
 bootstrap_paths_py() {
   "$PYTHON3_BIN" -I -B - \
     "${HOME:-}" \
@@ -704,23 +730,34 @@ bootstrap_paths_py() {
 import os
 import stat
 import sys
+import warnings
 
 home_raw, script_parent, invoked_parent, fleet_repo_raw, active_repo, tmpdir_raw = sys.argv[1:7]
 
 
 def err_write(msg):
-    if sys.stderr is None:
-        return
     try:
-        fd = sys.stderr.fileno()
         view = memoryview(msg.encode("utf-8", "replace"))
         while view:
-            n = os.write(fd, view)
+            n = os.write(2, view)
             if n <= 0:
                 break
             view = view[n:]
-    except (OSError, ValueError, AttributeError):
+    except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def fail(msg: str) -> None:
@@ -783,10 +820,19 @@ def validate(mode: str, raw: str, label: str) -> str:
         if os.path.isabs(trimmed):
             if "." in parts:
                 fail(f"refusing '.' component in {label}: {raw}")
+            if ".." in parts:
+                fail(f"refusing '..' component in {label}: {raw}")
         elif trimmed != ".":
             check_parts = parts[1:] if parts and parts[0] == "." else parts
             if "." in check_parts:
                 fail(f"refusing '.' component in {label}: {raw}")
+            seen_non_dotdot = False
+            for part in check_parts:
+                if part == "..":
+                    if seen_non_dotdot:
+                        fail(f"refusing '..' component in {label}: {raw}")
+                else:
+                    seen_non_dotdot = True
 
     try:
         st = os.lstat(trimmed)
@@ -857,7 +903,9 @@ SCRIPT_DIR=""
 SCRIPT_REPO_DIR=""
 REPO_DIR=""
 tmp_canon=""
-_paths_out="$(bootstrap_paths_py)" || exit 1
+_py_rc=0
+_paths_out="$(bootstrap_paths_py)" || _py_rc=$?
+(( _py_rc == 0 )) || exit "$_py_rc"
 _paths_rest="$_paths_out"
 [[ "$_paths_rest" == *$'\n'* ]] || die "Failed to parse validated startup paths"
 CANON_HOME="${_paths_rest%%$'\n'*}"; _paths_rest="${_paths_rest#*$'\n'}"
@@ -869,10 +917,15 @@ SCRIPT_REPO_DIR="${_paths_rest%%$'\n'*}"; _paths_rest="${_paths_rest#*$'\n'}"
 REPO_DIR="${_paths_rest%%$'\n'*}"; _paths_rest="${_paths_rest#*$'\n'}"
 [[ "$_paths_rest" == *$'\n'* ]] || die "Failed to parse validated startup paths"
 tmp_canon="${_paths_rest%%$'\n'*}"; _paths_rest="${_paths_rest#*$'\n'}"
-if [[ "$_paths_rest" != "__OMATAINER_PATHS_END__" || "$CANON_HOME" != /* || "$REPO_DIR" != /* ]]; then
+if [[ "$_paths_rest" != "__OMATAINER_PATHS_END__" \
+  || "$CANON_HOME" != /* \
+  || "$SCRIPT_DIR" != /* \
+  || "$SCRIPT_REPO_DIR" != /* \
+  || "$REPO_DIR" != /* \
+  || ( -n "$tmp_canon" && "$tmp_canon" != /* ) ]]; then
   die "Failed to parse validated startup paths"
 fi
-builtin unset -v -- _paths_out _paths_rest
+builtin unset -v -- _paths_out _paths_rest _py_rc
 
 export _OMATAINER_CI_ACTIVE_REPO="$REPO_DIR"
 
@@ -900,29 +953,37 @@ if (( use_caller_tmp == 0 )); then
     die "Cache path exists and is not a directory: $cache_dir"
   fi
   mkdir -p -- "$cache_dir"
-  cache_canon="$(validate_dir_py tmpdir "$cache_dir" "cache directory")" || exit 1
+  _py_rc=0
+  cache_canon="$(validate_dir_py tmpdir "$cache_dir" "cache directory")" || _py_rc=$?
+  (( _py_rc == 0 )) || exit "$_py_rc"
   if [[ "$cache_canon" == "$REPO_DIR" || "$cache_canon" == "$REPO_DIR/"* ]]; then
     die "Refusing cache directory inside repository directory: $cache_canon"
   fi
   old_umask="$(umask)"
   umask 077
-  _mk_dir="$("$MKTEMP_BIN" -d -- "$cache_canon/omatainer-ci.XXXXXX")"
+  _mk_rc=0
+  _mk_dir="$("$MKTEMP_BIN" -d -- "$cache_canon/omatainer-ci.XXXXXX")" || _mk_rc=$?
   umask "$old_umask"
-  if [[ -z "$_mk_dir" \
+  if (( _mk_rc != 0 )) \
+    || [[ -z "$_mk_dir" \
     || "$_mk_dir" == *$'\n'* \
     || "$_mk_dir" == *$'\r'* \
-    || "$_mk_dir" != "$cache_canon/omatainer-ci."* \
+    || "$_mk_dir" != "$cache_canon/omatainer-ci."?* \
     || "${_mk_dir#"$cache_canon/"}" == */* \
     || "$_mk_dir" == "/" \
     || ! -d "$_mk_dir" \
     || -L "$_mk_dir" ]]; then
     die "Failed to create private temporary directory"
   fi
-  if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* ]]; then
-    die "Refusing TMPDIR inside repository directory: $_mk_dir (repo: $REPO_DIR)"
+  _py_rc=0
+  _mk_canon="$(validate_dir_py tmpdir "$_mk_dir" "temporary directory")" || _py_rc=$?
+  (( _py_rc == 0 )) || exit "$_py_rc"
+  [[ "$_mk_canon" == "$_mk_dir" ]] || die "Failed to validate private temporary directory: $_mk_dir"
+  if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
+    die "Refusing TMPDIR overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
   fi
   CI_TMPDIR="$_mk_dir"
-  builtin unset -v -- _mk_dir
+  builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc
   BASE_TMPDIR="$CI_TMPDIR"
 fi
 if [[ "$BASE_TMPDIR" == "$REPO_DIR" || "$BASE_TMPDIR" == "$REPO_DIR/"* ]]; then
@@ -931,11 +992,13 @@ fi
 
 old_umask="$(umask)"
 umask 077
-_mk_dir="$("$MKTEMP_BIN" -d -- "$BASE_TMPDIR/omatainer-work.XXXXXX")"
-if [[ -z "$_mk_dir" \
+_mk_rc=0
+_mk_dir="$("$MKTEMP_BIN" -d -- "$BASE_TMPDIR/omatainer-work.XXXXXX")" || _mk_rc=$?
+if (( _mk_rc != 0 )) \
+  || [[ -z "$_mk_dir" \
   || "$_mk_dir" == *$'\n'* \
   || "$_mk_dir" == *$'\r'* \
-  || "$_mk_dir" != "$BASE_TMPDIR/omatainer-work."* \
+  || "$_mk_dir" != "$BASE_TMPDIR/omatainer-work."?* \
   || "${_mk_dir#"$BASE_TMPDIR/"}" == */* \
   || "$_mk_dir" == "/" \
   || ! -d "$_mk_dir" \
@@ -943,12 +1006,22 @@ if [[ -z "$_mk_dir" \
   umask "$old_umask"
   die "Failed to create private work directory"
 fi
-if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* ]]; then
+_py_rc=0
+_mk_canon="$(validate_dir_py tmpdir "$_mk_dir" "CI work directory")" || _py_rc=$?
+if (( _py_rc != 0 )); then
   umask "$old_umask"
-  die "Refusing CI work directory inside repository directory: $_mk_dir (repo: $REPO_DIR)"
+  exit "$_py_rc"
+fi
+if [[ "$_mk_canon" != "$_mk_dir" ]]; then
+  umask "$old_umask"
+  die "Failed to validate private work directory: $_mk_dir"
+fi
+if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
+  umask "$old_umask"
+  die "Refusing CI work directory overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
 fi
 CI_WORK="$_mk_dir"
-builtin unset -v -- _mk_dir
+builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc
 mkdir -p -m 700 -- \
   "$CI_WORK/tmp" \
   "$CI_WORK/wt-scan" \
@@ -999,12 +1072,14 @@ detect_git_repo() {
     [[ ! -L "$REPO_DIR/.git" ]] || die "Refusing symlinked .git in repository root: $REPO_DIR/.git"
     [[ -d "$REPO_DIR/.git" || -f "$REPO_DIR/.git" ]] || die "Refusing non-regular/non-directory .git in repository root: $REPO_DIR/.git"
     GIT_BIN="$(resolve_nonshim git)" || die "Repository contains .git but git is not found on PATH"
-    local git_top canon_top
+    [[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]] || die "Invalid GIT_BIN path: $GIT_BIN"
+    local git_top canon_top _py_rc=0
     git_top="$("$GIT_BIN" rev-parse --show-toplevel)" || die "Failed to inspect git repository at $REPO_DIR"
     if [[ "$git_top" == "$REPO_DIR" && ! -L "$git_top" && -d "$git_top" ]]; then
       canon_top="$REPO_DIR"
     else
-      canon_top="$(validate_dir_py dir "$git_top" "git toplevel")" || exit 1
+      canon_top="$(validate_dir_py dir "$git_top" "git toplevel")" || _py_rc=$?
+      (( _py_rc == 0 )) || return "$_py_rc"
     fi
     [[ "$canon_top" == "$REPO_DIR" ]] || die "git toplevel ($canon_top) does not match repository root ($REPO_DIR)"
     IN_GIT_REPO=1
@@ -1060,8 +1135,11 @@ check_no_gitleaks_overrides() {
 }
 
 # Stage working-tree or non-git files into $CI_WORK/wt-scan using strict dual-dir_fd
-# + O_NOFOLLOW traversal on BOTH source and destination, rejecting '..' traversal,
-# absolute paths, symlink escapes, non-regular files, and inode swaps.
+# + O_NOFOLLOW traversal on BOTH source and destination, failing closed on ALL
+# symlinks (zero-symlink repo policy), '..' traversal, absolute paths, symlink
+# escapes, non-regular files, and inode swaps. Uses direct os.write(2, ...) +
+# warnings.showwarning direct-FD-2 hook so 2>&- (EBADF) or broken-pipe (EPIPE)
+# stderr never triggers CPython exit 120.
 copy_for_scan_batch() {
   local mode="$1"
   local tracked_list="$2"
@@ -1071,21 +1149,32 @@ import os
 import shutil
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
-    if sys.stderr is None:
-        return
     try:
-        fd = sys.stderr.fileno()
         view = memoryview(msg.encode("utf-8", "replace"))
         while view:
-            n = os.write(fd, view)
+            n = os.write(2, view)
             if n <= 0:
                 break
             view = view[n:]
-    except (OSError, ValueError, AttributeError):
+    except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def fail(msg):
@@ -1221,16 +1310,17 @@ def stage_one(root_fd, scan_root_fd, rel):
             os.close(cur_fd)
 
 
+root_fd = -1
+scan_root_fd = -1
 try:
-    root_fd = os.open(repo_dir, dir_flags)
-except OSError as exc:
-    fail(f"failed to open repository root for secret scan: {repo_dir} ({exc})")
-try:
-    scan_root_fd = os.open(scan_dir, dir_flags)
-except OSError as exc:
-    os.close(root_fd)
-    fail(f"failed to open scan staging directory: {scan_dir} ({exc})")
-try:
+    try:
+        root_fd = os.open(repo_dir, dir_flags)
+    except OSError as exc:
+        fail(f"failed to open repository root for secret scan: {repo_dir} ({exc})")
+    try:
+        scan_root_fd = os.open(scan_dir, dir_flags)
+    except OSError as exc:
+        fail(f"failed to open scan staging directory: {scan_dir} ({exc})")
     seen = set()
     copied = 0
 
@@ -1254,14 +1344,17 @@ try:
         if stage_one(root_fd, scan_root_fd, rel):
             copied += 1
 finally:
-    os.close(scan_root_fd)
-    os.close(root_fd)
+    if scan_root_fd >= 0:
+        os.close(scan_root_fd)
+    if root_fd >= 0:
+        os.close(root_fd)
 
 sys.stdout.write(str(copied))
 PY
 }
 
 run_gitleaks_git() {
+  [[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]] || die "Invalid GIT_BIN path: $GIT_BIN"
   local git_dir="${GIT_BIN%/*}"
   "$ENV_BIN" -u GITLEAKS_CONFIG -u GITLEAKS_CONFIG_TOML \
     PATH="${git_dir}${PATH:+:$PATH}" \
@@ -1334,7 +1427,10 @@ run_gitleaks_scan() {
       || die "find failed while enumerating special working-tree files"
 
     if [[ -s "$wt_tracked" || -s "$wt_untracked" ]]; then
-      copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")" || exit 1
+      local _py_rc=0
+      copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")" || _py_rc=$?
+      (( _py_rc == 0 )) || return "$_py_rc"
+      [[ "$copied" =~ ^[0-9]+$ ]] || die "Invalid copied file count from copy_for_scan_batch: '$copied'"
     else
       copied=0
     fi
@@ -1352,7 +1448,10 @@ run_gitleaks_scan() {
       -o \( ! -type d \) -print0 > "$nongit_files" \
       || die "find failed while enumerating non-git files"
 
-    copied="$(copy_for_scan_batch nongit "" "$nongit_files")" || exit 1
+    local _py_rc=0
+    copied="$(copy_for_scan_batch nongit "" "$nongit_files")" || _py_rc=$?
+    (( _py_rc == 0 )) || return "$_py_rc"
+    [[ "$copied" =~ ^[0-9]+$ ]] || die "Invalid copied file count from copy_for_scan_batch: '$copied'"
     (( copied > 0 )) || die "No files found to scan in non-git directory $REPO_DIR"
     printf 'Scanning %d non-git file(s) with gitleaks dir...\n' "$copied"
     run_gitleaks_dir -- "$CI_WORK/wt-scan"
@@ -1400,18 +1499,25 @@ if (( canon_home_bytes + 17 <= 32 )); then
     umask "$old_umask"
     die "Cache path exists and is not a directory: $test_parent"
   fi
-  mkdir -p -- "$test_parent"
-  test_parent_canon="$(validate_dir_py tmpdir "$test_parent" "TEST_TMPDIR parent")" || { umask "$old_umask"; exit 1; }
+  mkdir -p -- "$test_parent" || { umask "$old_umask"; die "Failed to create cache directory for TEST_TMPDIR: $test_parent"; }
+  _py_rc=0
+  test_parent_canon="$(validate_dir_py tmpdir "$test_parent" "TEST_TMPDIR parent")" || _py_rc=$?
+  if (( _py_rc != 0 )); then
+    umask "$old_umask"
+    exit "$_py_rc"
+  fi
   if [[ "$test_parent_canon" == "$REPO_DIR" || "$test_parent_canon" == "$REPO_DIR/"* ]]; then
     umask "$old_umask"
     die "Refusing TEST_TMPDIR parent inside repository directory: $test_parent_canon"
   fi
-  _mk_dir="$("$MKTEMP_BIN" -d -- "$test_parent_canon/ot.XXXXXX")"
+  _mk_rc=0
+  _mk_dir="$("$MKTEMP_BIN" -d -- "$test_parent_canon/ot.XXXXXX")" || _mk_rc=$?
   umask "$old_umask"
-  if [[ -z "$_mk_dir" \
+  if (( _mk_rc != 0 )) \
+    || [[ -z "$_mk_dir" \
     || "$_mk_dir" == *$'\n'* \
     || "$_mk_dir" == *$'\r'* \
-    || "$_mk_dir" != "$test_parent_canon/ot."* \
+    || "$_mk_dir" != "$test_parent_canon/ot."?* \
     || "${_mk_dir#"$test_parent_canon/"}" == */* \
     || "$_mk_dir" == "/" \
     || ! -d "$_mk_dir" \
@@ -1419,17 +1525,24 @@ if (( canon_home_bytes + 17 <= 32 )); then
     die "Failed to create private test temporary directory"
   fi
 else
-  test_parent_canon="$(validate_dir_py tmpdir "/tmp" "system /tmp")" || { umask "$old_umask"; exit 1; }
+  _py_rc=0
+  test_parent_canon="$(validate_dir_py tmpdir "/tmp" "system /tmp")" || _py_rc=$?
+  if (( _py_rc != 0 )); then
+    umask "$old_umask"
+    exit "$_py_rc"
+  fi
   if [[ "$test_parent_canon" == "$REPO_DIR" || "$test_parent_canon" == "$REPO_DIR/"* ]]; then
     umask "$old_umask"
     die "Refusing TEST_TMPDIR parent inside repository directory: $test_parent_canon"
   fi
-  _mk_dir="$("$MKTEMP_BIN" -d -- "$test_parent_canon/oma-t.XXXXXX")"
+  _mk_rc=0
+  _mk_dir="$("$MKTEMP_BIN" -d -- "$test_parent_canon/oma-t.XXXXXX")" || _mk_rc=$?
   umask "$old_umask"
-  if [[ -z "$_mk_dir" \
+  if (( _mk_rc != 0 )) \
+    || [[ -z "$_mk_dir" \
     || "$_mk_dir" == *$'\n'* \
     || "$_mk_dir" == *$'\r'* \
-    || "$_mk_dir" != "$test_parent_canon/oma-t."* \
+    || "$_mk_dir" != "$test_parent_canon/oma-t."?* \
     || "${_mk_dir#"$test_parent_canon/"}" == */* \
     || "$_mk_dir" == "/" \
     || ! -d "$_mk_dir" \
@@ -1437,11 +1550,15 @@ else
     die "Failed to create private test temporary directory"
   fi
 fi
-if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* ]]; then
-  die "Refusing TEST_TMPDIR inside repository directory: $_mk_dir (repo: $REPO_DIR)"
+_py_rc=0
+_mk_canon="$(validate_dir_py tmpdir "$_mk_dir" "test temporary directory")" || _py_rc=$?
+(( _py_rc == 0 )) || exit "$_py_rc"
+[[ "$_mk_canon" == "$_mk_dir" ]] || die "Failed to validate private test temporary directory: $_mk_dir"
+if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
+  die "Refusing TEST_TMPDIR overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
 fi
 TEST_TMPDIR="$_mk_dir"
-builtin unset -v -- _mk_dir
+builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc
 
 # 5 GB RAM / zram-safe Cargo defaults. Never inject custom RUSTFLAGS so existing
 # warm target/ caches stay valid.
